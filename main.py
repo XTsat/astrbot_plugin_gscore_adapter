@@ -16,6 +16,7 @@ import json
 import time
 from base64 import b64encode
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast, override
 
@@ -64,8 +65,37 @@ _UNRESOLVED_WARN_INTERVAL = 600.0
 _UNRESOLVED_WARN_MAX = 256
 # 身份归属审计表容量(记录每个 openid 最近一次被解析成的 QQ)
 _AUDIT_MAX = 512
+# 身份回退: 出站回复命中这些文案即认为"该身份没有绑定", 用 OpenID 重试一次
+_FALLBACK_DEFAULT_PATTERNS = (
+    "未绑定",
+    "尚未绑定",
+    "请先绑定",
+    "绑定uid",
+    "绑定 uid",
+    "not bound",
+    "bind first",
+)
+# 这些前缀的指令不参与回退(避免重复执行写操作)
+_FALLBACK_DEFAULT_DENY_PREFIXES = ("绑定", "切换", "删除", "解绑", "签到")
+# 回退命中后该 openid 直接按 OpenID 上报的时长
+_FALLBACK_DEFAULT_TTL = 600
+_FALLBACK_PENDING_MAX = 256
+# 一条消息从上报到 core 首次回复的等待窗口
+_FALLBACK_WINDOW = 60.0
 # 缓存未命中哨兵(与"命中但值为 None"区分)
 _MISS = object()
+
+
+@dataclass
+class _PendingFallback:
+    """一条"已按 onebot 身份上报、等待 core 首次回复"的消息.
+
+    ``alt`` 是同一入站消息的 OpenID 版本, 需要回退时直接重放它.
+    """
+
+    alt: "MessageReceive"
+    deadline: float
+    state: str = "awaiting"
 
 
 def _cfg_str(config: AstrBotConfig, key: str, default: str) -> str:
@@ -161,6 +191,33 @@ class GsCoreAdapter(Star):
         # 官机增强服务可用性(仅在状态变化时打日志, 避免每条消息刷屏)
         self._official_api_seen: bool | None = None
 
+        # 身份回退: core 回"未绑定"时改用 OpenID 重试一次
+        self.OFFICIAL_IDENTITY_FALLBACK: bool = _cfg_bool(
+            config, "OFFICIAL_IDENTITY_FALLBACK", True
+        )
+        self._fallback_patterns: tuple[str, ...] = tuple(
+            p.lower()
+            for p in (
+                _cfg_str_list(config, "OFFICIAL_FALLBACK_PATTERNS")
+                or _FALLBACK_DEFAULT_PATTERNS
+            )
+            if p
+        )
+        self._fallback_deny: tuple[str, ...] = tuple(
+            p
+            for p in (
+                _cfg_str_list(config, "OFFICIAL_FALLBACK_DENY_PREFIXES")
+                or _FALLBACK_DEFAULT_DENY_PREFIXES
+            )
+            if p
+        )
+        self._fallback_ttl: float = float(
+            _cfg_int(config, "OFFICIAL_FALLBACK_TTL", _FALLBACK_DEFAULT_TTL)
+        )
+        self._fallback_pending: dict[tuple[str, str], _PendingFallback] = {}
+        self._fallback_cache: dict[tuple[str, str], float] = {}
+        self._fallback_tasks: set[asyncio.Task[None]] = set()
+
         self.client: GsClient = GsClient(
             context,
             bot_id=_cfg_str(config, "BOT_ID", "AstrBot"),
@@ -170,6 +227,8 @@ class GsCoreAdapter(Star):
             max_retry=_cfg_int(config, "MAX_RETRY_TIMES", 30),
             temp_dir=self.temp_dir,
         )
+        # 下发前的拦截钩子: 命中"未绑定"回复时改走 OpenID 重试
+        self.client.outbound_hook = self._on_outbound
 
     @override
     async def initialize(self) -> None:
@@ -181,6 +240,11 @@ class GsCoreAdapter(Star):
 
     @override
     async def terminate(self) -> None:
+        for task in list(self._fallback_tasks):
+            task.cancel()
+        self._fallback_tasks.clear()
+        self._fallback_pending.clear()
+        self._fallback_cache.clear()
         await self.client.stop()
 
     def _clean_temp_dir(self) -> None:
@@ -945,6 +1009,95 @@ class GsCoreAdapter(Star):
             f"[GsCore] 官机身份已解析, 按 bot_id=onebot 上报以复用 onebot 绑定: {detail}"
         )
 
+    # ------------------------------------------------------------------
+    # 身份回退: core 回"未绑定"时改用 OpenID 重试一次
+    # ------------------------------------------------------------------
+    def _fallback_cache_hit(self, platform_id: str, openid: str) -> bool:
+        """该 openid 是否已在 TTL 内被判定为"onebot 侧没有数据"."""
+        key = (platform_id, openid)
+        deadline = self._fallback_cache.get(key)
+        if deadline is None:
+            return False
+        if time.monotonic() >= deadline:
+            self._fallback_cache.pop(key, None)
+            return False
+        return True
+
+    def _remember_fallback(self, platform_id: str, openid: str) -> None:
+        if len(self._fallback_cache) >= _AUDIT_MAX:
+            self._fallback_cache.clear()
+        self._fallback_cache[(platform_id, openid)] = time.monotonic() + self._fallback_ttl
+
+    def _register_pending(self, platform_id: str, msg_id: str, alt: MessageReceive) -> None:
+        """登记"等待 core 首次回复"的消息, 超出窗口自动失效."""
+        now = time.monotonic()
+        if len(self._fallback_pending) >= _FALLBACK_PENDING_MAX:
+            for key, item in list(self._fallback_pending.items()):
+                if item.deadline <= now:
+                    self._fallback_pending.pop(key, None)
+            if len(self._fallback_pending) >= _FALLBACK_PENDING_MAX:
+                self._fallback_pending.clear()
+        self._fallback_pending[(platform_id, msg_id)] = _PendingFallback(
+            alt=alt, deadline=now + _FALLBACK_WINDOW
+        )
+
+    def _fallback_denied(self, event: AstrMessageEvent) -> bool:
+        """命中禁用前缀的指令不参与回退(避免重复执行写操作)."""
+        text = self._plain_text(event)
+        return any(text.startswith(p) for p in self._fallback_deny)
+
+    @staticmethod
+    def _outbound_text(msg: object) -> str:
+        parts: list[str] = []
+        for seg in getattr(msg, "content", None) or []:
+            if getattr(seg, "type", None) == "text":
+                data = getattr(seg, "data", None)
+                if data:
+                    parts.append(str(data))
+        return "".join(parts)
+
+    async def _on_outbound(self, msg: object) -> str:
+        """发送前判定这条回复是否要拦下并触发身份回退.
+
+        Returns:
+            ``"drop"`` 表示拦下这一帧(已触发重试), ``"send"`` 表示正常发送.
+        """
+        if not self.OFFICIAL_IDENTITY_FALLBACK:
+            return "send"
+        platform_id = str(getattr(msg, "bot_self_id", "") or "")
+        msg_id = str(getattr(msg, "msg_id", "") or "")
+        key = (platform_id, msg_id)
+        pending = self._fallback_pending.get(key)
+        if pending is None:
+            return "send"
+        # 首帧非"未绑定"或已过窗口: 本条消息不再考虑回退
+        if pending.state != "awaiting" or time.monotonic() > pending.deadline:
+            self._fallback_pending.pop(key, None)
+            return "send"
+        text = self._outbound_text(msg).lower()
+        if not text or not any(p in text for p in self._fallback_patterns):
+            self._fallback_pending.pop(key, None)
+            return "send"
+
+        pending.state = "replaying"
+        openid = str(pending.alt.user_id or "")
+        self._remember_fallback(platform_id, openid)
+        logger.info(
+            "[GsCore] 官机身份回退: core 回复未绑定, 改用 OpenID 重试一次 "
+            f"(openid={openid} | platform={platform_id})"
+        )
+        task = asyncio.create_task(self._replay_alt(pending))
+        self._fallback_tasks.add(task)
+        task.add_done_callback(self._fallback_tasks.discard)
+        return "drop"
+
+    async def _replay_alt(self, pending: _PendingFallback) -> None:
+        """把同一入站消息换成 OpenID 身份重放一次."""
+        try:
+            await self.client.report(pending.alt)
+        except Exception as exc:  # noqa: BLE001 - 重试失败只记日志, 不影响主流程
+            logger.warning(f"[GsCore] 官机身份回退重试失败: {exc}")
+
     def _platform_appid(self, platform_id: str) -> str:
         """从平台实例上取官机 AppID(取不到返回空串)."""
         platform = self.context.get_platform_inst(platform_id) if platform_id else None
@@ -1004,21 +1157,39 @@ class GsCoreAdapter(Star):
         # bot_id=onebot 上报, 以复用用户已有的 onebot 绑定 (一次绑定两端通用).
         report_bot_id = bot_id
         avatar = ""
+        sender_openid = ""
+        group_openid: str | None = None
+        converted = False
         if pn in QQ_OFFICIAL_PLATFORMS:
             sender_openid = str(event.get_sender_id())
             group_openid = group_id
-            # 官方机器人 user_id/group_id 是 OpenID, 需要转成真实 QQ 号再上报 core
-            sender_qq, group_qq = await self._resolve_official_identity(
-                event, platform_id
+            # 之前已被判定"onebot 侧没有数据"的用户, TTL 内直接按 OpenID 上报,
+            # 省掉"先切过去、被回未绑定、再回退"的一整轮
+            cached_openid = (
+                self.OFFICIAL_IDENTITY_FALLBACK
+                and self._fallback_cache_hit(platform_id, sender_openid)
             )
+            if cached_openid:
+                sender_qq, group_qq = None, None
+                logger.debug(
+                    f"[GsCore] 官机身份回退缓存命中, 仍按 OpenID 上报(openid={sender_openid})"
+                )
+            else:
+                # 官方机器人 user_id/group_id 是 OpenID, 需要转成真实 QQ 号再上报 core
+                sender_qq, group_qq = await self._resolve_official_identity(
+                    event, platform_id
+                )
             # 群聊必须 user+group 都解析成功才动字段, 否则会混进同一命名空间
             if sender_qq and (not is_group or group_qq):
+                converted = True
                 user_id = sender_qq
                 group_id = group_qq or group_id
                 report_bot_id = "onebot"
                 self._audit_identity_switch(
                     platform_id, sender_openid, sender_qq, group_openid, group_qq
                 )
+            elif cached_openid:
+                pass  # 缓存命中, 属于预期行为, 不再告警
             elif not sender_qq:
                 self._warn_once(
                     f"user:{platform_id}:{sender_openid}",
@@ -1036,19 +1207,47 @@ class GsCoreAdapter(Star):
         elif pn == "aiocqhttp":
             avatar = f"https://q1.qlogo.cn/g?b=qq&nk={user_id}&s=640"
 
+        sender = {"nickname": event.get_sender_name(), "avatar": avatar}
+        # 非 onebot 平台下发时以 msg_id 回读会话 id(core 会原样带回)
+        msg_id = event.get_session_id()
         msg = MessageReceive(
             bot_id=report_bot_id,
             bot_self_id=platform_id,
             user_type=("group" if is_group else "direct"),
             group_id=group_id,
             user_id=user_id,
-            sender={"nickname": event.get_sender_name(), "avatar": avatar},
+            sender=sender,
             content=content,
-            # 非 onebot 平台下发时以 msg_id 回读会话 id(core 会原样带回)
-            msg_id=event.get_session_id(),
+            msg_id=msg_id,
             user_pm=pm,
         )
         logger.info(f"【发送】[gsuid-core]: {msg.bot_id} <- {pn}/{platform_id}")
+
+        # 发生过身份切换时, 预构造 OpenID 版帧: core 回"未绑定"就用它重试一次
+        if (
+            converted
+            and self.OFFICIAL_IDENTITY_FALLBACK
+            and not self._fallback_denied(event)
+        ):
+            self._register_pending(
+                platform_id,
+                msg_id,
+                MessageReceive(
+                    bot_id=bot_id,
+                    bot_self_id=platform_id,
+                    user_type=("group" if is_group else "direct"),
+                    group_id=group_openid,
+                    user_id=sender_openid,
+                    sender={
+                        "nickname": sender["nickname"],
+                        "avatar": self._official_avatar(event, platform_id, None),
+                    },
+                    content=content,
+                    msg_id=msg_id,
+                    user_pm=pm,
+                ),
+            )
+
         await self.client.report(msg)
 
     @filter.permission_type(filter.PermissionType.ADMIN)

@@ -9,6 +9,7 @@
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
 
@@ -72,6 +73,8 @@ class GsClient:
         self.ws_token: str = ws_token
         self.max_retry: int = max_retry
         self.temp_dir: Path = temp_dir
+        # 发送前拦截钩子(插件注入): 返回 "drop" 表示这一帧不发
+        self.outbound_hook: Callable[[MessageSend], Awaitable[str]] | None = None
 
         self._ws: ClientConnection | None = None
         self._queue: asyncio.Queue[MessageReceive] = asyncio.Queue()
@@ -224,6 +227,16 @@ class GsClient:
     async def _send_to_platform(self, msg: MessageSend) -> str | list[str] | None:
         if not (msg.target_id and msg.content):
             return None
+
+        if self.outbound_hook is not None:
+            try:
+                decision = await self.outbound_hook(msg)
+            except Exception as exc:  # noqa: BLE001 - 钩子异常不能挡住正常下发
+                logger.warning(f"[GsCore] 出站拦截钩子异常, 按正常发送处理: {exc}")
+            else:
+                if decision == "drop":
+                    logger.info(f"[GsCore] 已拦下该条回复(等待身份回退): {msg.target_id}")
+                    return None
 
         platform = self.context.get_platform_inst(msg.bot_self_id)
         if platform is None:

@@ -23,6 +23,9 @@
   - 若已安装 [QQ 官机增强](https://github.com/Railgun19457/astrbot_plugin_qq_official_plus) 且管理员已在其面板确认用户/群的 `OpenID → QQ` 映射，则官机消息按**真实 QQ / 群号 + `bot_id=onebot`** 上报 core，复用 onebot 侧已有绑定。
   - 关闭后一律按 OpenID 上报（`bot_id=qq_official`）。
   - **老用户的历史数据在 `bot_id=qq_official` 命名空间下，切换后会查不到**，需要另行迁移，或保持关闭。
+- `OFFICIAL_IDENTITY_FALLBACK`：切换身份后 core 回「未绑定」时自动回退，默认 `true`。
+  - 拦下那条「未绑定」回复，改用 OpenID 身份把同一条消息重试一次，`OFFICIAL_FALLBACK_TTL` 秒内该用户不再尝试切换（因此只有首条消息会多花一点时间）。
+  - 判定关键词 `OFFICIAL_FALLBACK_PATTERNS`、豁免前缀 `OFFICIAL_FALLBACK_DENY_PREFIXES` 均可配置，留空使用内置集合。
 
 ## v0.5.0 新特性
 
