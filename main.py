@@ -13,10 +13,11 @@
 
 import asyncio
 import json
+import time
 from base64 import b64encode
 from collections.abc import AsyncGenerator
 from pathlib import Path
-from typing import Any, override
+from typing import Any, cast, override
 
 import aiofiles
 
@@ -44,6 +45,7 @@ from astrbot.core.platform.message_type import MessageType
 from astrbot.core.star.filter.event_message_type import EventMessageType
 
 from .client import GsClient
+from .constants import PLATFORM_BOT_ID_ALIASES, QQ_OFFICIAL_PLATFORMS
 from .meta_event import build_meta_receive
 from .models import Message as GsMessage
 from .models import MessageReceive
@@ -51,11 +53,18 @@ from .models import MessageReceive
 PLUGIN_NAME = "astrbot_plugin_gscore_adapter"
 _NODE_MARK = "[合并转发]"
 _NODE_MAX_DEPTH = 3
-# QQ 官方机器人的平台名(user_id/group_id 为 OpenID, 需要解析成真实 QQ 号)
-_QQ_OFFICIAL_PLATFORMS = frozenset({"qq_official", "qq_official_webhook"})
 # astrbot_plugin_qq_official_plus 暴露的插件间服务, 用于 OpenID→QQ 映射查询
 _QQ_OFFICIAL_PLUS_ID = "railgun19457/astrbot_plugin_qq_official_plus"
 _QQ_OFFICIAL_API_SERVICE = "qq-official-api"
+# OpenID→QQ 解析结果的缓存时长: 官机每条消息都要查, 缓存后既省查询, 又让
+# 面板上新确认的映射最多延迟这么久生效
+_RESOLVE_CACHE_TTL = 10.0
+_RESOLVE_CACHE_MAX = 512
+# 同一个 OpenID/群"未确认映射"告警的去重窗口, 避免每条消息刷屏
+_UNRESOLVED_WARN_INTERVAL = 600.0
+_UNRESOLVED_WARN_MAX = 256
+# 缓存未命中哨兵(与"命中但值为 None"区分)
+_MISS = object()
 
 
 def _cfg_str(config: AstrBotConfig, key: str, default: str) -> str:
@@ -139,6 +148,10 @@ class GsCoreAdapter(Star):
         self.temp_dir: Path = StarTools.get_data_dir(PLUGIN_NAME) / "temp"
         self.temp_dir.mkdir(parents=True, exist_ok=True)
 
+        # OpenID→QQ 解析结果短 TTL 缓存与告警去重表(见 _cache_get/_warn_once)
+        self._resolve_cache: dict[tuple[str, ...], tuple[float, object]] = {}
+        self._warned: dict[str, float] = {}
+
         self.client: GsClient = GsClient(
             context,
             bot_id=_cfg_str(config, "BOT_ID", "AstrBot"),
@@ -166,6 +179,40 @@ class GsCoreAdapter(Star):
                     f.unlink()
         except OSError as e:
             logger.warning(f"[GsCore] 清理临时目录失败: {e}")
+
+    # ------------------------------------------------------------------
+    # OpenID→QQ 解析结果的短 TTL 缓存 / 告警去重
+    # ------------------------------------------------------------------
+    def _cache_get(self, key: tuple[str, ...]) -> object:
+        """读解析缓存; 未命中或已过期返回 ``_MISS`` 哨兵."""
+        hit = self._resolve_cache.get(key)
+        if hit is None:
+            return _MISS
+        stamp, value = hit
+        if time.monotonic() - stamp >= _RESOLVE_CACHE_TTL:
+            self._resolve_cache.pop(key, None)
+            return _MISS
+        return value
+
+    def _cache_put(self, key: tuple[str, ...], value: object) -> None:
+        """写入解析缓存; 超过容量上限直接整体清空(简单且不会无限增长)."""
+        if len(self._resolve_cache) >= _RESOLVE_CACHE_MAX:
+            self._resolve_cache.clear()
+        self._resolve_cache[key] = (time.monotonic(), value)
+
+    def _warn_once(self, key: str, message: str) -> None:
+        """同一个 key 在 ``_UNRESOLVED_WARN_INTERVAL`` 内只告警一次.
+
+        官机每条消息都会尝试解析身份, 未确认映射的用户若不节流会把日志刷满.
+        """
+        now = time.monotonic()
+        last = self._warned.get(key)
+        if last is not None and now - last < _UNRESOLVED_WARN_INTERVAL:
+            return
+        if len(self._warned) >= _UNRESOLVED_WARN_MAX:
+            self._warned.clear()
+        self._warned[key] = now
+        logger.warning(message)
 
     def _plain_text(self, event: AstrMessageEvent) -> str:
         """取消息的纯文本正文.
@@ -579,23 +626,29 @@ class GsCoreAdapter(Star):
             core 侧的 at 段列表; 机器人自身占位符返回空列表.
         """
         value = str(msg.qq)
-        if value in _QQ_OFFICIAL_PLATFORMS or value == "qq_official":
+        if value in QQ_OFFICIAL_PLATFORMS:
+            # 适配器注入的"@机器人自身"占位符(如 At(qq="qq_official"))
             return []
         if (
-            event.get_platform_name() in _QQ_OFFICIAL_PLATFORMS
+            event.get_platform_name() in QQ_OFFICIAL_PLATFORMS
             and value
-            and value.isalnum()
             and value != "all"
         ):
+            platform_id = event.get_platform_id() or event.get_self_id()
+            cache_key = ("at", platform_id, value)
+            cached = self._cache_get(cache_key)
+            if cached is not _MISS:
+                return [GsMessage(type="at", data=cast(str, cached))]
             api = await self._get_qq_official_api()
             if api is not None:
-                platform_id = event.get_platform_id() or event.get_self_id()
                 try:
                     resolved = await api.resolve_qq(platform_id, value)
-                    if resolved:
-                        value = resolved
                 except Exception as exc:  # noqa: BLE001 - 解析失败保留原值
                     logger.debug(f"[GsCore] 解析 @ 用户 OpenID 到 QQ 失败: {exc}")
+                else:
+                    if resolved:
+                        value = str(resolved)
+                        self._cache_put(cache_key, value)
         return [GsMessage(type="at", data=value)]
 
     async def _build_single_content(
@@ -695,7 +748,7 @@ class GsCoreAdapter(Star):
 
         pn = event.get_platform_name()
         # bot_id在gscore内部数据库具有唯一标识符，修改将会造成breaking change
-        bot_id = "onebot" if pn == "aiocqhttp" else pn
+        bot_id = PLATFORM_BOT_ID_ALIASES.get(pn, pn)
         # bot_self_id 使用平台实例 id, 下发时据此路由回对应平台
         platform_id = event.get_platform_id() or event.get_self_id()
         pm = 1 if event.is_admin() else 6
@@ -727,20 +780,33 @@ class GsCoreAdapter(Star):
     async def _get_qq_official_api(self):
         """获取 QQ 官机增强插件暴露的 qq-official-api 服务句柄.
 
-        未安装或未启用该插件时返回 None, 调用方回退到原始 OpenID.
+        未安装或未启用该插件时返回 None, 调用方回退到原始 OpenID. 先用同步的
+        ``probe`` 探一下, 缺失时不必靠 require 抛异常(每条消息都会走到这里).
 
         Returns:
             服务句柄; 服务不可用时为 None.
         """
+        registry = getattr(self.context, "service", None)
+        if registry is None:
+            return None
+        probe = getattr(registry, "probe", None)
+        missing = callable(probe) and not probe(
+            _QQ_OFFICIAL_PLUS_ID, _QQ_OFFICIAL_API_SERVICE
+        )
+        if missing:
+            logger.debug(
+                "[GsCore] 未找到 qq-official-api 服务, 官方机器人消息仍按 OpenID 上报"
+            )
+            return None
         try:
-            return await self.context.service.require(
+            return await registry.require(
                 _QQ_OFFICIAL_PLUS_ID,
                 _QQ_OFFICIAL_API_SERVICE,
                 timeout=0,
             )
-        except (ServiceUnavailableError, AttributeError):
+        except ServiceUnavailableError:
             logger.debug(
-                "[GsCore] 未找到 qq-official-api 服务, 官方机器人消息仍按 OpenID 上报"
+                "[GsCore] qq-official-api 服务当前不可用, 官方机器人消息仍按 OpenID 上报"
             )
             return None
 
@@ -754,6 +820,9 @@ class GsCoreAdapter(Star):
         (astrbot_plugin_qq_official_plus) 的 qq-official-api 服务查询已确认的
         OpenID→QQ 映射, 解析不到时返回 None.
 
+        结果按 ``(platform_id, sender_openid, group_openid)`` 缓存
+        ``_RESOLVE_CACHE_TTL`` 秒, 避免官机高频消息每次都查库.
+
         Args:
             event: 当前消息事件.
             platform_id: 平台实例 id, 同时作为服务查询的 target.
@@ -761,12 +830,18 @@ class GsCoreAdapter(Star):
         Returns:
             ``(用户 QQ 号, 群 QQ 号)``, 任一项无已确认映射时为 None.
         """
-        api = await self._get_qq_official_api()
-        if api is None:
-            return None, None
-
         sender_openid = str(event.get_sender_id() or "").strip()
         group_openid = str(event.get_group_id() or "").strip()
+
+        cache_key = ("identity", platform_id, sender_openid, group_openid)
+        cached = self._cache_get(cache_key)
+        if cached is not _MISS:
+            return cast(tuple[str | None, str | None], cached)
+
+        api = await self._get_qq_official_api()
+        if api is None:
+            # 不缓存: 装好/启用插件后应立即生效
+            return None, None
 
         sender_qq: str | None = None
         if sender_openid:
@@ -782,15 +857,20 @@ class GsCoreAdapter(Star):
             except Exception as exc:  # noqa: BLE001 - 解析失败不应中断消息上报
                 logger.warning(f"[GsCore] 解析群 OpenID 到群号失败: {exc}")
 
-        logger.info(
+        result = (
+            str(sender_qq) if sender_qq else None,
+            str(group_qq) if group_qq else None,
+        )
+        logger.debug(
             "[GsCore] 官方身份解析: user {} -> {} | group {} -> {}".format(
                 sender_openid or "-",
-                sender_qq or "未确认",
+                result[0] or "未确认",
                 group_openid or "-",
-                group_qq or "未配对",
+                result[1] or "未配对",
             )
         )
-        return sender_qq, group_qq
+        self._cache_put(cache_key, result)
+        return result
 
     async def _report_message(
         self,
@@ -813,43 +893,42 @@ class GsCoreAdapter(Star):
         # (bot_id, user_id) 隔离, 若能把 OpenID 解析成真实 QQ/群号, 就改按
         # bot_id=onebot 上报, 以复用用户已有的 onebot 绑定 (一次绑定两端通用).
         report_bot_id = bot_id
-        sender_qq: str | None = None
-        group_qq: str | None = None
-        if pn in _QQ_OFFICIAL_PLATFORMS:
+        avatar = ""
+        if pn in QQ_OFFICIAL_PLATFORMS:
             # 官方机器人 user_id/group_id 是 OpenID, 需要转成真实 QQ 号再上报 core
             sender_qq, group_qq = await self._resolve_official_identity(
                 event, platform_id
             )
-            if sender_qq:
-                user_id = sender_qq
-            else:
-                logger.warning(
-                    "[GsCore] 未找到该用户的已确认 OpenID→QQ 映射, 仍按 OpenID 上报; "
-                    "请在 QQ 官机增强面板确认该用户映射 "
-                    f"(openid={event.get_sender_id()})"
-                )
-            if group_qq:
-                group_id = group_qq
-            elif group_id:
-                logger.debug(
-                    f"[GsCore] 群 {group_id} 暂无已确认的 OpenID→群号映射, 仍按 OpenID 上报"
-                )
-            # 群聊需 user+group 都解析成功才切命名空间, 避免把 OpenID 当群号写进 onebot
+            # 群聊要 user+group 都解析成功才动字段: 否则会把真实群号/OpenID 混进
+            # 同一个命名空间(user_id 与 group_id 必须同进同退)
             if sender_qq and (not is_group or group_qq):
+                user_id = sender_qq
+                group_id = group_qq or group_id
                 report_bot_id = "onebot"
-                logger.info(
+                logger.debug(
                     "[GsCore] 官方身份已解析, 按 bot_id=onebot 上报以复用 onebot 绑定"
                 )
-
-        if pn in _QQ_OFFICIAL_PLATFORMS:
-            if sender_qq:
-                avatar = f"https://q1.qlogo.cn/g?b=qq&nk={sender_qq}&s=640"
+            elif not sender_qq:
+                self._warn_once(
+                    f"user:{platform_id}:{event.get_sender_id()}",
+                    "[GsCore] 未找到该用户的已确认 OpenID→QQ 映射, 仍按 OpenID 上报; "
+                    "请在 QQ 官机增强面板确认该用户映射 "
+                    f"(openid={event.get_sender_id()})",
+                )
             else:
-                avatar = f"https://q.qlogo.cn/qqapp/{self_id}/{event.get_sender_id()}/100"
+                self._warn_once(
+                    f"group:{platform_id}:{group_id}",
+                    f"[GsCore] 群 {group_id} 暂无已确认的 OpenID→群号映射, 该群消息仍按 "
+                    "OpenID 上报; 请在 QQ 官机增强面板完成群配对",
+                )
+            # 头像只要用户已解析就用真实 QQ 头像, 与是否切命名空间无关
+            avatar = (
+                f"https://q1.qlogo.cn/g?b=qq&nk={sender_qq}&s=640"
+                if sender_qq
+                else f"https://q.qlogo.cn/qqapp/{self_id}/{event.get_sender_id()}/100"
+            )
         elif pn == "aiocqhttp":
             avatar = f"https://q1.qlogo.cn/g?b=qq&nk={user_id}&s=640"
-        else:
-            avatar = ""
 
         msg = MessageReceive(
             bot_id=report_bot_id,
@@ -863,7 +942,7 @@ class GsCoreAdapter(Star):
             msg_id=event.get_session_id(),
             user_pm=pm,
         )
-        logger.info(f"【发送】[gsuid-core]: {msg.bot_id}")
+        logger.info(f"【发送】[gsuid-core]: {msg.bot_id} <- {pn}/{platform_id}")
         await self.client.report(msg)
 
     @filter.permission_type(filter.PermissionType.ADMIN)

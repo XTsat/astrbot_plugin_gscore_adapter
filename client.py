@@ -23,6 +23,7 @@ from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 from websockets.protocol import State
 
+from .constants import PLATFORM_BOT_ID_ALIASES, QQ_OFFICIAL_PLATFORMS
 from .models import Message as GsMessage
 from .models import MessageReceive, MessageSend
 from .send_utils import (
@@ -38,6 +39,28 @@ RECONNECT_INTERVAL = 5  # 秒
 # 下发时直接用 target_id 作为会话 id 的平台;
 # 其余平台回读上报时塞进 msg_id 的 AstrBot 会话 id
 _TARGET_ID_PLATFORMS = ("onebot", "aiocqhttp", "dingtalk", "lark", "wechatpadpro")
+
+
+def _component_bot_id(platform_name: str, bot_id: str) -> str:
+    """推导"组件能力口径"用的 bot_id.
+
+    上报侧可能为了复用 onebot 绑定把 bot_id 改写成 ``onebot``(见
+    ``main._report_message``), core 会原样回传, 但平台依旧是 QQ 官方机器人。
+    ``send_utils.gs_to_components`` 里的 bot_id 实际用于判断"平台具备什么
+    能力"(原生合并转发 / ``file://`` 直通), 若跟着被改写的 bot_id 走, 官机
+    就会收到自身解析不了的 ``Nodes`` 组件而被静默丢弃。故此处按平台名回推
+    上报时的原始 bot_id, 与命名空间解耦。
+
+    Args:
+        platform_name: 平台适配器名(``Platform.meta().name``).
+        bot_id: core 下发的 bot_id.
+
+    Returns:
+        组件转换应使用的 bot_id.
+    """
+    if not platform_name:
+        return bot_id
+    return PLATFORM_BOT_ID_ALIASES.get(platform_name, platform_name)
 
 
 class GsClient:
@@ -173,13 +196,18 @@ class GsClient:
     async def _handle_packet(self, raw: "str | bytes") -> None:
         msg = msgjson.decode(raw, type=MessageSend)
 
-        # core 请求在 Bot 侧打印日志的回显包, 不当普通消息发送
-        if msg.bot_id == self.bot_id:
-            if msg.content:
-                _data = msg.content[0]
-                if _data.type and _data.type.startswith("log"):
-                    _type = _data.type.split("_")[-1].lower()
-                    _ = getattr(logger, _type, logger.info)(_data.data)
+        # core 请求在 Bot 侧打印日志的回显包, 不当普通消息发送.
+        # 只拦 log 回显: 下发路由看的是 bot_self_id, bot_id 只是命名空间, 可能是
+        # 被改写过的值(官方机器人解析成功后会按 onebot 上报并原样回传), 按
+        # bot_id 一律丢弃会误杀正常下发。
+        if (
+            msg.bot_id == self.bot_id
+            and msg.content
+            and (msg.content[0].type or "").startswith("log")
+        ):
+            _data = msg.content[0]
+            _type = _data.type.split("_")[-1].lower()
+            _ = getattr(logger, _type, logger.info)(_data.data)
             return
 
         logger.info(
@@ -211,12 +239,19 @@ class GsClient:
             return None
 
         platform = self.context.get_platform_inst(msg.bot_self_id)
-        platform_name = platform.meta().name if platform is not None else ""
+        if platform is None:
+            # 平台实例不在(未加载/已卸载): 后续既无法定位会话也没有下发通道,
+            # 提前告警避免把 target_id 当会话 id 一路带进通用发送
+            logger.warning(
+                f"[GsCore] 未找到平台实例 {msg.bot_self_id}, 消息无法下发: {msg.target_id}"
+            )
+            return None
+        platform_name = platform.meta().name
 
         # qq_official 一律用上报时塞进 msg_id 的 AstrBot 会话 id 来回读会话:
         # 即便上游为复用 onebot 绑定把 bot_id 改成了 onebot, target_id 仍是
         # 真实群号/QQ, 不能当作 group_openid/openid 使用.
-        if platform_name in ("qq_official", "qq_official_webhook"):
+        if platform_name in QQ_OFFICIAL_PLATFORMS:
             session_id = msg.msg_id
         elif msg.bot_id in _TARGET_ID_PLATFORMS:
             session_id = msg.target_id
@@ -227,7 +262,10 @@ class GsClient:
             return None
 
         components = await gs_to_components(
-            msg.content, msg.bot_id, platform, self.temp_dir
+            msg.content,
+            _component_bot_id(platform_name, msg.bot_id),
+            platform,
+            self.temp_dir,
         )
         if not components:
             return None
@@ -239,7 +277,7 @@ class GsClient:
 
         # aiocqhttp 直发以捕获平台出站 message_id(供 wait_recall 回执);
         # 其余平台走 AstrBot 通用会话发送(拿不到 id, 回执 id=None)
-        if platform is not None and platform.meta().name == "aiocqhttp":
+        if platform_name == "aiocqhttp":
             sid = session_id.split("_")[-1] if is_group else session_id
             if sid.isdigit():
                 return await aiocqhttp_send(
@@ -251,8 +289,10 @@ class GsClient:
                 )
 
         # qq_official 通用发送会丢弃/污染 msg_id 退化为主动消息(无权限);
-        # 直发并复用缓存的入站 msg_id 走被动回复, 详见 qqofficial_send
-        if platform is not None and platform.meta().name == "qq_official":
+        # 直发并复用缓存的入站 msg_id 走被动回复, 详见 qqofficial_send.
+        # 注意只有 qq_official 适配器有这套缓存/直发通道, webhook 适配器
+        # 结构不同, 仍走下面的通用发送路径。
+        if platform_name == "qq_official":
             await qqofficial_send(
                 platform,
                 chain,
