@@ -22,7 +22,13 @@ import aiofiles
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
-from astrbot.api.star import Context, Star, StarTools, register
+from astrbot.api.star import (
+    Context,
+    ServiceUnavailableError,
+    Star,
+    StarTools,
+    register,
+)
 from astrbot.core.message.components import (
     At,
     File,
@@ -45,6 +51,11 @@ from .models import MessageReceive
 PLUGIN_NAME = "astrbot_plugin_gscore_adapter"
 _NODE_MARK = "[合并转发]"
 _NODE_MAX_DEPTH = 3
+# QQ 官方机器人的平台名(user_id/group_id 为 OpenID, 需要解析成真实 QQ 号)
+_QQ_OFFICIAL_PLATFORMS = frozenset({"qq_official", "qq_official_webhook"})
+# astrbot_plugin_qq_official_plus 暴露的插件间服务, 用于 OpenID→QQ 映射查询
+_QQ_OFFICIAL_PLUS_ID = "railgun19457/astrbot_plugin_qq_official_plus"
+_QQ_OFFICIAL_API_SERVICE = "qq-official-api"
 
 
 def _cfg_str(config: AstrBotConfig, key: str, default: str) -> str:
@@ -551,6 +562,42 @@ class GsCoreAdapter(Star):
             data=items if items else [GsMessage(type="text", data=_NODE_MARK)],
         )
 
+    async def _convert_at(
+        self, msg: At, event: AstrMessageEvent
+    ) -> list[GsMessage]:
+        """转换 @ 段.
+
+        QQ 官方适配器会注入 ``At(qq="qq_official")`` 表示"@机器人自身", core
+        侧不需要这一段 (避免被当成 @查询 的目标); 其余 @ 的 OpenID 尽量解析成
+        真实 QQ, 让 @查询 能命中 onebot 下的绑定.
+
+        Args:
+            msg: AstrBot 的 At 段.
+            event: 当前消息事件.
+
+        Returns:
+            core 侧的 at 段列表; 机器人自身占位符返回空列表.
+        """
+        value = str(msg.qq)
+        if value in _QQ_OFFICIAL_PLATFORMS or value == "qq_official":
+            return []
+        if (
+            event.get_platform_name() in _QQ_OFFICIAL_PLATFORMS
+            and value
+            and value.isalnum()
+            and value != "all"
+        ):
+            api = await self._get_qq_official_api()
+            if api is not None:
+                platform_id = event.get_platform_id() or event.get_self_id()
+                try:
+                    resolved = await api.resolve_qq(platform_id, value)
+                    if resolved:
+                        value = resolved
+                except Exception as exc:  # noqa: BLE001 - 解析失败保留原值
+                    logger.debug(f"[GsCore] 解析 @ 用户 OpenID 到 QQ 失败: {exc}")
+        return [GsMessage(type="at", data=value)]
+
     async def _build_single_content(
         self,
         msg: object,
@@ -568,7 +615,7 @@ class GsCoreAdapter(Star):
         if isinstance(msg, Plain):
             return [GsMessage(type="text", data=msg.text)]
         if isinstance(msg, At):
-            return [GsMessage(type="at", data=str(msg.qq))]
+            return await self._convert_at(msg, event)
         if isinstance(msg, Forward):
             return [await self._forward_to_node(msg, event)]
         if isinstance(msg, (Node, Nodes)):
@@ -677,6 +724,74 @@ class GsCoreAdapter(Star):
                     "[GsCore] 当前消息命中GSCORE_ONLY_PREFIXES，已调用 stop_event() 拦截后续 AstrBot LLM 流程"
                 )
 
+    async def _get_qq_official_api(self):
+        """获取 QQ 官机增强插件暴露的 qq-official-api 服务句柄.
+
+        未安装或未启用该插件时返回 None, 调用方回退到原始 OpenID.
+
+        Returns:
+            服务句柄; 服务不可用时为 None.
+        """
+        try:
+            return await self.context.service.require(
+                _QQ_OFFICIAL_PLUS_ID,
+                _QQ_OFFICIAL_API_SERVICE,
+                timeout=0,
+            )
+        except (ServiceUnavailableError, AttributeError):
+            logger.debug(
+                "[GsCore] 未找到 qq-official-api 服务, 官方机器人消息仍按 OpenID 上报"
+            )
+            return None
+
+    async def _resolve_official_identity(
+        self, event: AstrMessageEvent, platform_id: str
+    ) -> tuple[str | None, str | None]:
+        """把 QQ 官方机器人的 OpenID 解析为真实 QQ 号.
+
+        官方机器人适配器把 user_id/group_id 设计成 OpenID, 而 gsuid_core 以真实
+        QQ 号/群号做账号绑定. 这里通过 QQ 官机增强插件
+        (astrbot_plugin_qq_official_plus) 的 qq-official-api 服务查询已确认的
+        OpenID→QQ 映射, 解析不到时返回 None.
+
+        Args:
+            event: 当前消息事件.
+            platform_id: 平台实例 id, 同时作为服务查询的 target.
+
+        Returns:
+            ``(用户 QQ 号, 群 QQ 号)``, 任一项无已确认映射时为 None.
+        """
+        api = await self._get_qq_official_api()
+        if api is None:
+            return None, None
+
+        sender_openid = str(event.get_sender_id() or "").strip()
+        group_openid = str(event.get_group_id() or "").strip()
+
+        sender_qq: str | None = None
+        if sender_openid:
+            try:
+                sender_qq = await api.resolve_qq(platform_id, sender_openid)
+            except Exception as exc:  # noqa: BLE001 - 解析失败不应中断消息上报
+                logger.warning(f"[GsCore] 解析用户 OpenID 到 QQ 失败: {exc}")
+
+        group_qq: str | None = None
+        if group_openid:
+            try:
+                group_qq = await api.resolve_group_qq(platform_id, group_openid)
+            except Exception as exc:  # noqa: BLE001 - 解析失败不应中断消息上报
+                logger.warning(f"[GsCore] 解析群 OpenID 到群号失败: {exc}")
+
+        logger.info(
+            "[GsCore] 官方身份解析: user {} -> {} | group {} -> {}".format(
+                sender_openid or "-",
+                sender_qq or "未确认",
+                group_openid or "-",
+                group_qq or "未配对",
+            )
+        )
+        return sender_qq, group_qq
+
     async def _report_message(
         self,
         event: AstrMessageEvent,
@@ -691,28 +806,56 @@ class GsCoreAdapter(Star):
             return
 
         user_id = str(event.get_sender_id())
-        if pn == "qq_official":
-            platform = self.context.get_platform_inst(platform_id)
-            appid = str(getattr(platform, "appid", "") or "")
-            avatar = f"https://q.qlogo.cn/qqapp/{appid}/{user_id}/100" if appid else ""
+        group_id = event.get_group_id() or _onebot_temp_group_id(event) or None
+        is_group = event.get_message_type() == MessageType.GROUP_MESSAGE
+
+        # 官方机器人默认以自身平台名作为 bot_id; 但 gsuid_core 的用户数据按
+        # (bot_id, user_id) 隔离, 若能把 OpenID 解析成真实 QQ/群号, 就改按
+        # bot_id=onebot 上报, 以复用用户已有的 onebot 绑定 (一次绑定两端通用).
+        report_bot_id = bot_id
+        sender_qq: str | None = None
+        group_qq: str | None = None
+        if pn in _QQ_OFFICIAL_PLATFORMS:
+            # 官方机器人 user_id/group_id 是 OpenID, 需要转成真实 QQ 号再上报 core
+            sender_qq, group_qq = await self._resolve_official_identity(
+                event, platform_id
+            )
+            if sender_qq:
+                user_id = sender_qq
+            else:
+                logger.warning(
+                    "[GsCore] 未找到该用户的已确认 OpenID→QQ 映射, 仍按 OpenID 上报; "
+                    "请在 QQ 官机增强面板确认该用户映射 "
+                    f"(openid={event.get_sender_id()})"
+                )
+            if group_qq:
+                group_id = group_qq
+            elif group_id:
+                logger.debug(
+                    f"[GsCore] 群 {group_id} 暂无已确认的 OpenID→群号映射, 仍按 OpenID 上报"
+                )
+            # 群聊需 user+group 都解析成功才切命名空间, 避免把 OpenID 当群号写进 onebot
+            if sender_qq and (not is_group or group_qq):
+                report_bot_id = "onebot"
+                logger.info(
+                    "[GsCore] 官方身份已解析, 按 bot_id=onebot 上报以复用 onebot 绑定"
+                )
+
+        if pn in _QQ_OFFICIAL_PLATFORMS:
+            if sender_qq:
+                avatar = f"https://q1.qlogo.cn/g?b=qq&nk={sender_qq}&s=640"
+            else:
+                avatar = f"https://q.qlogo.cn/qqapp/{self_id}/{event.get_sender_id()}/100"
         elif pn == "aiocqhttp":
             avatar = f"https://q1.qlogo.cn/g?b=qq&nk={user_id}&s=640"
         else:
             avatar = ""
 
         msg = MessageReceive(
-            bot_id=bot_id,
+            bot_id=report_bot_id,
             bot_self_id=platform_id,
-            user_type=(
-                "group"
-                if event.get_message_type() == MessageType.GROUP_MESSAGE
-                else "direct"
-            ),
-            group_id=(
-                event.get_group_id()
-                or _onebot_temp_group_id(event)
-                or None
-            ),
+            user_type=("group" if is_group else "direct"),
+            group_id=group_id,
             user_id=user_id,
             sender={"nickname": event.get_sender_name(), "avatar": avatar},
             content=content,

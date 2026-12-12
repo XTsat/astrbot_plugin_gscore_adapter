@@ -210,7 +210,15 @@ class GsClient:
         if not (msg.target_id and msg.content):
             return None
 
-        if msg.bot_id in _TARGET_ID_PLATFORMS:
+        platform = self.context.get_platform_inst(msg.bot_self_id)
+        platform_name = platform.meta().name if platform is not None else ""
+
+        # qq_official 一律用上报时塞进 msg_id 的 AstrBot 会话 id 来回读会话:
+        # 即便上游为复用 onebot 绑定把 bot_id 改成了 onebot, target_id 仍是
+        # 真实群号/QQ, 不能当作 group_openid/openid 使用.
+        if platform_name in ("qq_official", "qq_official_webhook"):
+            session_id = msg.msg_id
+        elif msg.bot_id in _TARGET_ID_PLATFORMS:
             session_id = msg.target_id
         else:
             session_id = msg.msg_id
@@ -218,7 +226,6 @@ class GsClient:
             logger.warning(f"[GsCore] 消息{msg}没有session_id")
             return None
 
-        platform = self.context.get_platform_inst(msg.bot_self_id)
         components = await gs_to_components(
             msg.content, msg.bot_id, platform, self.temp_dir
         )
