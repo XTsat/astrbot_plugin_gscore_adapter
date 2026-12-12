@@ -56,8 +56,7 @@ _NODE_MAX_DEPTH = 3
 # astrbot_plugin_qq_official_plus 暴露的插件间服务, 用于 OpenID→QQ 映射查询
 _QQ_OFFICIAL_PLUS_ID = "railgun19457/astrbot_plugin_qq_official_plus"
 _QQ_OFFICIAL_API_SERVICE = "qq-official-api"
-# OpenID→QQ 解析结果的缓存时长: 官机每条消息都要查, 缓存后既省查询, 又让
-# 面板上新确认的映射最多延迟这么久生效
+# 解析结果缓存时长(面板改映射后最多延迟这么久生效)
 _RESOLVE_CACHE_TTL = 10.0
 _RESOLVE_CACHE_MAX = 512
 # 同一个 OpenID/群"未确认映射"告警的去重窗口, 避免每条消息刷屏
@@ -146,7 +145,7 @@ class GsCoreAdapter(Star):
         self.GSCORE_ONLY_PREFIXES_STRICT: bool = _cfg_bool(
             config, "GSCORE_ONLY_PREFIXES_STRICT", False
         )
-        # 官机身份解析总开关: 关掉即一律按 OpenID 上报(旧口径), 不查映射不切命名空间
+        # 官机身份解析总开关: 关掉即一律按 OpenID 上报, 不查映射不切命名空间
         self.OFFICIAL_RESOLVE_IDENTITY: bool = _cfg_bool(
             config, "OFFICIAL_RESOLVE_IDENTITY", True
         )
@@ -175,9 +174,7 @@ class GsCoreAdapter(Star):
     @override
     async def initialize(self) -> None:
         self._clean_temp_dir()
-        # 启动时就打一条"官机解析当前处于什么状态", 否则这个隐式依赖只有
-        # 出问题(绑定突然变了/没了)时才会被人发现. 未接入时先不判定——插件加载
-        # 顺序可能让服务还没注册, 交给首条官机消息的探测结果来打.
+        # 已接入就先打一条状态; 未接入留给首条官机消息的探测结果
         if self._probe_official_api():
             self._log_official_api_state(True)
         await self.client.start()
@@ -629,34 +626,25 @@ class GsCoreAdapter(Star):
     ) -> list[GsMessage]:
         """转换 @ 段.
 
-        官机消息里的 @ 分两类, 必须区别对待:
-
-        - **@机器人自身**: AstrBot 官机适配器在私聊/私信里塞占位符
-          ``At(qq="qq_official")``, 在群里塞 ``At(qq=<机器人自身 openid>)``
-          (即 ``event.get_self_id()``)。gsuid_core 判定"@了机器人"的唯一口径是
-          ``at 段 data == bot_self_id`` (见 core handler 的 at 分支: 命中即置
-          ``is_tome``/``at_bot`` 且**不**写入 ``event.at``)。所以这里把它回填成
-          上报时用的 ``bot_self_id``: 既保留"@机器人才触发"的语义, 又不会让占位
-          符污染 ``event.at``(那是 @查询 的目标: ``user_id = ev.at or ev.user_id``)。
-        - **@其他人**: 群聊里 @ 别人带的是真实 OpenID, 尽量解析成真实 QQ 号,
-          让 ``@某人 查询`` 能命中 onebot 下的绑定; 解析不到就原样保留。
+        @机器人自身统一回填成上报时的 ``bot_self_id``(保留 at 触发语义, 且不占用
+        @查询 的目标位); @其他人尽量解析成真实 QQ, 解析不到原样保留.
 
         Args:
             msg: AstrBot 的 At 段.
             event: 当前消息事件.
 
         Returns:
-            core 侧的 at 段列表(机器自身占位符已回填, 空 @ 返回空列表).
+            core 侧的 at 段列表; 空 @ 返回空列表.
         """
         value = str(msg.qq)
         if not value:
             return []
 
         if event.get_platform_name() in QQ_OFFICIAL_PLATFORMS:
-            # 与 _report_message 保持同一口径, 否则 core 匹配不上 bot_self_id
+            # 与 _report_message 同口径
             bot_self_id = event.get_platform_id() or event.get_self_id()
             if value in QQ_OFFICIAL_PLATFORMS or value == event.get_self_id():
-                # "@机器人自身" 与身份解析无关, 始终回填(否则会污染 event.at)
+                # "@机器人自身" 与身份解析无关, 始终回填
                 return [GsMessage(type="at", data=bot_self_id)]
             if self.OFFICIAL_RESOLVE_IDENTITY and value != "all":
                 cache_key = ("at", bot_self_id, value)
@@ -810,11 +798,7 @@ class GsCoreAdapter(Star):
         return bool(probe(_QQ_OFFICIAL_PLUS_ID, _QQ_OFFICIAL_API_SERVICE))
 
     def _log_official_api_state(self, ready: bool) -> None:
-        """官机解析状态变化时打一条 info 级日志(状态未变则静默).
-
-        "是否接入官机增强插件"是隐式的行为开关: 它会让上报身份在 OpenID 与
-        真实 QQ 之间切换, 进而改变 core 侧数据归属. 这条日志让该状态在启动与
-        每次变化时都可见, 避免"绑定突然变了"无从排查.
+        """官机解析状态变化时打一条 info 日志(状态未变则静默).
 
         Args:
             ready: 服务是否可用.
@@ -872,20 +856,16 @@ class GsCoreAdapter(Star):
     ) -> tuple[str | None, str | None]:
         """把 QQ 官方机器人的 OpenID 解析为真实 QQ 号.
 
-        官方机器人适配器把 user_id/group_id 设计成 OpenID, 而 gsuid_core 以真实
-        QQ 号/群号做账号绑定. 这里通过 QQ 官机增强插件
-        (astrbot_plugin_qq_official_plus) 的 qq-official-api 服务查询已确认的
-        OpenID→QQ 映射, 解析不到时返回 None.
-
-        结果按 ``(platform_id, sender_openid, group_openid)`` 缓存
-        ``_RESOLVE_CACHE_TTL`` 秒, 避免官机高频消息每次都查库.
+        映射来自 QQ 官机增强插件的 qq-official-api 服务(由管理员在其面板确认),
+        解析不到时返回 None. 结果按 ``(platform_id, sender_openid, group_openid)``
+        缓存 ``_RESOLVE_CACHE_TTL`` 秒.
 
         Args:
             event: 当前消息事件.
             platform_id: 平台实例 id, 同时作为服务查询的 target.
 
         Returns:
-            ``(用户 QQ 号, 群 QQ 号)``, 任一项无已确认映射时为 None.
+            ``(用户 QQ 号, 群 QQ 号)``, 任一项无管理员确认的映射时为 None.
         """
         if not self.OFFICIAL_RESOLVE_IDENTITY:
             return None, None
@@ -940,11 +920,7 @@ class GsCoreAdapter(Star):
         group_openid: str | None,
         group_qq: str | None,
     ) -> None:
-        """身份归属变更留痕.
-
-        同一个 ``(platform_id, openid)`` 只在"映射首次出现"或"变成另一个 QQ"
-        时打一条 info, 其余降到 debug —— 既能倒查"谁被换成了哪个 QQ", 又不会让
-        官机高频群每条消息刷屏.
+        """身份归属变更留痕: 首次解析或映射变更时打 info, 其余降 debug.
 
         Args:
             platform_id: 平台实例 id.
@@ -970,12 +946,7 @@ class GsCoreAdapter(Star):
         )
 
     def _platform_appid(self, platform_id: str) -> str:
-        """从平台实例上取 QQ 官方机器人的 AppID(取不到返回空串).
-
-        官机头像 URL ``q.qlogo.cn/qqapp/{AppID}/{OpenID}/100`` 的第二段是
-        **AppID**, 不是 ``event.get_self_id()``(那在群里是机器人 openid, 私聊
-        是 ``unknown_selfid``)。两个官机适配器都保存了 ``self.appid``。
-        """
+        """从平台实例上取官机 AppID(取不到返回空串)."""
         platform = self.context.get_platform_inst(platform_id) if platform_id else None
         if platform is None:
             return ""
@@ -990,10 +961,7 @@ class GsCoreAdapter(Star):
     def _official_avatar(
         self, event: AstrMessageEvent, platform_id: str, sender_qq: str | None
     ) -> str:
-        """取 QQ 官方机器人消息的头像 URL.
-
-        依次尝试: 已解析的真实 QQ -> 平台自带的 sender_avatar -> AppID+OpenID
-        的官机头像接口 -> 空串(宁可不显示, 也不要拼一条必然 404 的链).
+        """取 QQ 官方机器人消息的头像 URL(真实QQ -> sender_avatar -> AppID 头像 -> 空串).
 
         Args:
             event: 当前消息事件.
@@ -1043,28 +1011,26 @@ class GsCoreAdapter(Star):
             sender_qq, group_qq = await self._resolve_official_identity(
                 event, platform_id
             )
-            # 群聊要 user+group 都解析成功才动字段: 否则会把真实群号/OpenID 混进
-            # 同一个命名空间(user_id 与 group_id 必须同进同退)
+            # 群聊必须 user+group 都解析成功才动字段, 否则会混进同一命名空间
             if sender_qq and (not is_group or group_qq):
                 user_id = sender_qq
                 group_id = group_qq or group_id
                 report_bot_id = "onebot"
-                # 审计日志: 归属变更必须留痕, 否则"绑定突然变了"无从倒查
                 self._audit_identity_switch(
                     platform_id, sender_openid, sender_qq, group_openid, group_qq
                 )
             elif not sender_qq:
                 self._warn_once(
                     f"user:{platform_id}:{sender_openid}",
-                    "[GsCore] 未找到该用户的已确认 OpenID→QQ 映射, 仍按 OpenID 上报; "
-                    "请在 QQ 官机增强面板确认该用户映射 "
+                    "[GsCore] 未找到该用户的 OpenID→QQ 映射(需管理员在 QQ官机增强 面板确认), "
+                    "仍按 OpenID 上报 "
                     f"(openid={sender_openid})",
                 )
             else:
                 self._warn_once(
                     f"group:{platform_id}:{group_openid}",
-                    f"[GsCore] 群 {group_openid} 暂无已确认的 OpenID→群号映射, 该群消息仍按 "
-                    "OpenID 上报; 请在 QQ 官机增强面板完成群配对",
+                    f"[GsCore] 群 {group_openid} 暂无 OpenID→群号映射(需管理员在 QQ官机增强 "
+                    "面板完成群配对), 该群消息仍按 OpenID 上报",
                 )
             avatar = self._official_avatar(event, platform_id, sender_qq)
         elif pn == "aiocqhttp":

@@ -44,7 +44,7 @@
     "OFFICIAL_RESOLVE_IDENTITY": {
         "description": "QQ官方机器人身份解析为真实QQ",
         "type": "bool",
-        "hint": "开启后若装有QQ官机增强插件且该用户/群已确认映射，则按真实QQ/群号上报GsCore并复用onebot绑定；关闭则一律按OpenID上报（旧口径）",
+        "hint": "开启后，若已安装 QQ官机增强 且管理员已在其面板确认该用户/群的 OpenID→QQ 映射（映射由该插件提供），则按真实QQ/群号上报GsCore并复用onebot绑定；关闭则一律按OpenID上报。插件仓库：https://github.com/Railgun19457/astrbot_plugin_qq_official_plus",
         "default": true
     }
 }

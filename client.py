@@ -42,21 +42,10 @@ _TARGET_ID_PLATFORMS = ("onebot", "aiocqhttp", "dingtalk", "lark", "wechatpadpro
 
 
 def _component_bot_id(platform_name: str, bot_id: str) -> str:
-    """推导"组件能力口径"用的 bot_id.
+    """推导组件转换用的 bot_id.
 
-    上报侧可能为了复用 onebot 绑定把 bot_id 改写成 ``onebot``(见
-    ``main._report_message``), core 会原样回传, 但平台依旧是 QQ 官方机器人。
-    ``send_utils.gs_to_components`` 里的 bot_id 实际用于判断"平台具备什么
-    能力"(原生合并转发 / ``file://`` 直通), 若跟着被改写的 bot_id 走, 官机
-    就会收到自身解析不了的 ``Nodes`` 组件而被静默丢弃。故此处按平台名回推
-    上报时的原始 bot_id, 与命名空间解耦。
-
-    Args:
-        platform_name: 平台适配器名(``Platform.meta().name``).
-        bot_id: core 下发的 bot_id.
-
-    Returns:
-        组件转换应使用的 bot_id.
+    按平台名回推上报时的原始 bot_id(上报侧可能把官机改写成 onebot), 供
+    ``gs_to_components`` 判断平台能力.
     """
     if not platform_name:
         return bot_id
@@ -196,10 +185,8 @@ class GsClient:
     async def _handle_packet(self, raw: "str | bytes") -> None:
         msg = msgjson.decode(raw, type=MessageSend)
 
-        # core 请求在 Bot 侧打印日志的回显包, 不当普通消息发送.
-        # 只拦 log 回显: 下发路由看的是 bot_self_id, bot_id 只是命名空间, 可能是
-        # 被改写过的值(官方机器人解析成功后会按 onebot 上报并原样回传), 按
-        # bot_id 一律丢弃会误杀正常下发。
+        # log 回显包不当普通消息发送; 只拦 log 段, 不能按 bot_id 丢弃
+        # (bot_id 是命名空间, 可能被上报侧改写成 onebot).
         if (
             msg.bot_id == self.bot_id
             and msg.content
@@ -240,8 +227,7 @@ class GsClient:
 
         platform = self.context.get_platform_inst(msg.bot_self_id)
         if platform is None:
-            # 平台实例不在(未加载/已卸载): 后续既无法定位会话也没有下发通道,
-            # 提前告警避免把 target_id 当会话 id 一路带进通用发送
+            # 平台实例不在(未加载/已卸载)时无法定位会话, 提前告警
             logger.warning(
                 f"[GsCore] 未找到平台实例 {msg.bot_self_id}, 消息无法下发: {msg.target_id}"
             )
@@ -289,9 +275,7 @@ class GsClient:
                 )
 
         # qq_official 通用发送会丢弃/污染 msg_id 退化为主动消息(无权限);
-        # 直发并复用缓存的入站 msg_id 走被动回复, 详见 qqofficial_send.
-        # 注意只有 qq_official 适配器有这套缓存/直发通道, webhook 适配器
-        # 结构不同, 仍走下面的通用发送路径。
+        # 直发并复用缓存的入站 msg_id 走被动回复, 详见 qqofficial_send
         if platform_name == "qq_official":
             await qqofficial_send(
                 platform,
