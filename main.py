@@ -614,41 +614,49 @@ class GsCoreAdapter(Star):
     ) -> list[GsMessage]:
         """转换 @ 段.
 
-        QQ 官方适配器会注入 ``At(qq="qq_official")`` 表示"@机器人自身", core
-        侧不需要这一段 (避免被当成 @查询 的目标); 其余 @ 的 OpenID 尽量解析成
-        真实 QQ, 让 @查询 能命中 onebot 下的绑定.
+        官机消息里的 @ 分两类, 必须区别对待:
+
+        - **@机器人自身**: AstrBot 官机适配器在私聊/私信里塞占位符
+          ``At(qq="qq_official")``, 在群里塞 ``At(qq=<机器人自身 openid>)``
+          (即 ``event.get_self_id()``)。gsuid_core 判定"@了机器人"的唯一口径是
+          ``at 段 data == bot_self_id`` (见 core handler 的 at 分支: 命中即置
+          ``is_tome``/``at_bot`` 且**不**写入 ``event.at``)。所以这里把它回填成
+          上报时用的 ``bot_self_id``: 既保留"@机器人才触发"的语义, 又不会让占位
+          符污染 ``event.at``(那是 @查询 的目标: ``user_id = ev.at or ev.user_id``)。
+        - **@其他人**: 群聊里 @ 别人带的是真实 OpenID, 尽量解析成真实 QQ 号,
+          让 ``@某人 查询`` 能命中 onebot 下的绑定; 解析不到就原样保留。
 
         Args:
             msg: AstrBot 的 At 段.
             event: 当前消息事件.
 
         Returns:
-            core 侧的 at 段列表; 机器人自身占位符返回空列表.
+            core 侧的 at 段列表(机器自身占位符已回填, 空 @ 返回空列表).
         """
         value = str(msg.qq)
-        if value in QQ_OFFICIAL_PLATFORMS:
-            # 适配器注入的"@机器人自身"占位符(如 At(qq="qq_official"))
+        if not value:
             return []
-        if (
-            event.get_platform_name() in QQ_OFFICIAL_PLATFORMS
-            and value
-            and value != "all"
-        ):
-            platform_id = event.get_platform_id() or event.get_self_id()
-            cache_key = ("at", platform_id, value)
-            cached = self._cache_get(cache_key)
-            if cached is not _MISS:
-                return [GsMessage(type="at", data=cast(str, cached))]
-            api = await self._get_qq_official_api()
-            if api is not None:
-                try:
-                    resolved = await api.resolve_qq(platform_id, value)
-                except Exception as exc:  # noqa: BLE001 - 解析失败保留原值
-                    logger.debug(f"[GsCore] 解析 @ 用户 OpenID 到 QQ 失败: {exc}")
-                else:
-                    if resolved:
-                        value = str(resolved)
-                        self._cache_put(cache_key, value)
+
+        if event.get_platform_name() in QQ_OFFICIAL_PLATFORMS:
+            # 与 _report_message 保持同一口径, 否则 core 匹配不上 bot_self_id
+            bot_self_id = event.get_platform_id() or event.get_self_id()
+            if value in QQ_OFFICIAL_PLATFORMS or value == event.get_self_id():
+                return [GsMessage(type="at", data=bot_self_id)]
+            if value != "all":
+                cache_key = ("at", bot_self_id, value)
+                cached = self._cache_get(cache_key)
+                if cached is not _MISS:
+                    return [GsMessage(type="at", data=cast(str, cached))]
+                api = await self._get_qq_official_api()
+                if api is not None:
+                    try:
+                        resolved = await api.resolve_qq(bot_self_id, value)
+                    except Exception as exc:  # noqa: BLE001 - 解析失败保留原值
+                        logger.debug(f"[GsCore] 解析 @ 用户 OpenID 到 QQ 失败: {exc}")
+                    else:
+                        if resolved:
+                            value = str(resolved)
+                            self._cache_put(cache_key, value)
         return [GsMessage(type="at", data=value)]
 
     async def _build_single_content(
