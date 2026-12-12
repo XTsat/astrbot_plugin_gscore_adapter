@@ -1,64 +1,92 @@
-# ⚙️ astrbot_plugin_gscore_adapter v0.6.0
+<div align="center">
+<img src="logo.png" alt="早柚核心适配器（GsCore）" width="160" />
+<h1>早柚核心适配器（GsCore）</h1>
+<p><strong>用于链接SayuCore（早柚核心）的适配器！适用于多种游戏功能, 原神、星铁、绝区零、鸣潮、雀魂等游戏的最佳工具箱！</strong></p>
+<p><sub>多平台消息互通 &nbsp;&nbsp; 消息段完整转换 &nbsp;&nbsp; 群事件上报 &nbsp;&nbsp; 官方机器人身份解析</sub></p>
+<p><strong>中文</strong> &nbsp;/&nbsp; <a href="README_en.md">English</a></p>
+</div>
 
-> [!IMPORTANT]  
-> 请注意！该插件并不能开箱即用，你还需要完成Core的安装和配置！！
->
-> 如果使用Docker安装Core，请务必确保HOST和PORT填写正确，该插件可以修改链接Core的HOST和PORT！！
->
-> 类似ISSUES [#12] [#10] 
+> [!IMPORTANT]
+> 本插件不能开箱即用，需要先安装并配置好[早柚核心](https://docs.sayu-bot.com/)（gsuid_core）。
+> 用 Docker 部署 core 时，务必确认填对了 core 的地址与端口——连接不上多半是这两项的问题，可用 `/连接 core` 重试。
 
-[早柚核心](https://docs.sayu-bot.com/)
-**💖一套业务逻辑，多个平台支持！**
+## 功能
 
-**🎉 [详细文档](https://docs.sayu-bot.com)** ( [快速开始(安装)](https://docs.sayu-bot.com/Started/InstallCore.html) | [链接Bot](https://docs.sayu-bot.com/LinkBots/AdapterList.html) | [插件市场](https://docs.sayu-bot.com/InstallPlugins/PluginsList.html) )
+把 AstrBot 收到的消息转给[早柚核心](https://docs.sayu-bot.com/)（gsuid_core）处理，再把 core 的回复发回各平台——同一个 core，多个平台共用一套绑定与插件。
 
-## 配置补充
+- **多平台**：QQ（OneBot / 官方机器人）、Telegram、Discord、飞书、微信等，取决于你装了哪些 AstrBot 平台适配器。
+- **消息段完整转换**：文本、图片、语音、视频、文件、`@`、引用回复、合并转发、卡片消息都能双向传递；合并转发在 OneBot 端走原生转发，其它平台自动展开成多条。
+- **群事件上报**：进群、退群、戳一戳这类事件单独上报给 core，可被 core 插件监听到。
+- **撤回与禁言**：core 请求撤回、禁言时会调用对应平台的接口；需要回执的发送会返回平台真实消息 ID。
+- **指令前缀控制**：命中配置前缀的消息只交给 core，不再让 AstrBot 的大模型抢答；其余消息照常由 AstrBot 处理。
+- **QQ 官方机器人身份解析**：装了 [QQ 官机增强](https://github.com/Railgun19457/astrbot_plugin_qq_official_plus) 并由管理员确认映射后，官方机器人的消息按真实 QQ / 群号进入 core，直接复用你已有的绑定，不必在官机下再绑一次。
 
-- `GSCORE_ONLY_PREFIXES_STRICT`：是否只转发命中前缀的消息，默认 `false`。
-  - 打开后只有命中前缀的消息转发给 GsCore，其余消息不转发。
-- `GSCORE_ONLY_PREFIXES`：拦截 AstrBot 回复的触发前缀，示例 `["core", "gs", "sr", "zzz", "ww"]`。
-  - 当用户消息文本命中这些前缀时，消息仅会发送给 GsCore，并显式调用 `event.stop_event()` 阻断后续 LLM 流程。
-  - 匹配规则是**纯前缀匹配**（忽略大小写）：`wwmr`、`wwmr签到`、`wwmr1` 都算命中。
-- `OFFICIAL_RESOLVE_IDENTITY`：QQ 官方机器人身份解析，默认 `true`。
-  - 若已安装 [QQ 官机增强](https://github.com/Railgun19457/astrbot_plugin_qq_official_plus) 且管理员已在其面板确认用户/群的 `OpenID → QQ` 映射，则官机消息按**真实 QQ / 群号 + `bot_id=onebot`** 上报 core，复用 onebot 侧已有绑定。
-  - 关闭后一律按 OpenID 上报（`bot_id=qq_official`）。
-  - **老用户的历史数据在 `bot_id=qq_official` 命名空间下，切换后会查不到**，需要另行迁移，或保持关闭。
-- `OFFICIAL_IDENTITY_FALLBACK`：切换身份后 core 回「未绑定」时自动回退，默认 `true`。
-  - 拦下那条「未绑定」回复，改用 OpenID 身份把同一条消息重试一次，`OFFICIAL_FALLBACK_TTL` 秒内该用户不再尝试切换（因此只有首条消息会多花一点时间）。
-  - 判定关键词 `OFFICIAL_FALLBACK_PATTERNS`（默认 `未绑定/尚未绑定/请先绑定/绑定uid/not bound/bind first`）与豁免前缀 `OFFICIAL_FALLBACK_DENY_PREFIXES`（默认 `绑定/切换/删除/解绑/签到`）均可在面板增删。
+## 指令
 
-## 升级说明
+| 指令 | 权限 | 说明 |
+|---|---|---|
+| `/连接 core` | 管理员 | 手动重连 core。连接失败排查完网络后用它重试，不必重启 AstrBot |
 
-- 配置已按 `connection` / `forwarding` / `official` 分组。**从 0.5.9 及更早版本升级时，框架只会按新 schema 重建配置，旧的扁平配置项会被丢弃**，请在升级后重新填写连接参数（IP / PORT / WS_TOKEN 等）。
-- 同理，**降级**回扁平配置的版本也会重置配置，回滚时请一并恢复配置文件。
+`/连接core`、`/链接core` 为兼容保留的旧写法。
 
-## v0.5.0 新特性
+## 配置
 
-- ✨ **元事件上报**：监听三种标准元事件 `user_join_group`(进群) / `user_exit_group`(退群) / `poke`(戳一戳)，以 `meta-<事件名>` 单段消息上报 core，可被插件 `@sv.on_meta(...)` 触发器消费，`data` 字段与 NoneBot2 适配器完全一致。目前 AstrBot 仅 aiocqhttp(OneBot V11) 平台会向插件下发此类事件，其余平台待框架支持后可在 `meta_event.py` 中直接扩展。
-- ✨ **撤回回执（`wait_recall`）**：core 下发的 `MessageSend.echo` 非空时，发送完成后回传 `recall_message_id` 回执，插件侧 `await bot.send(msg, wait_recall=True)` 可拿到平台真实消息 id。aiocqhttp 平台直发并捕获真实 `message_id`；其余平台回执 `id=None`（core 立即结算，不会空等超时）。
-- ✨ **主动撤回（`bot.unsend`）**：处理 core 下发的 `excute_delete_message` 控制包，支持 aiocqhttp / telegram / lark / discord 平台撤回。
-- ✨ **禁言（`bot.ban`）**：处理 core 下发的 `excute_ban_user` 段，支持 aiocqhttp 平台（`duration=0` 解除禁言）。
-- ✨ **管理员命令** `/连接 core`（别名 `/连接core`、`/链接core`）：手动重连 core。
-- ♻️ **结构重构**：连接生命周期独立为 `client.py`（统一监督循环，断连暂存消息、重连补发），下发与控制包处理独立为 `send_utils.py`，元事件映射独立为 `meta_event.py`；插件加载即自动连接 core，卸载/重载时优雅断开；临时文件改存 `data/plugin_data/astrbot_plugin_gscore_adapter/temp` 并在启动时自动清理。
+配置在 AstrBot 的插件配置页里按三组展示。
 
-## 优点&特色
+### 连接设置
 
-- 🔀 **异步优先**：异步处理~~大量~~消息流，不会阻塞任务运行
-- 🔧 **易于开发**：即使完全没有接触过Python，也能在一小时内迅速上手 👉 [插件编写指南](https://docs.sayu-bot.com/CodePlugins/CookBook.html)
-- ♻ **热重载**：修改插件配置&安装插件&更新插件，无需重启也能直接应用
-- **🌎 [网页控制台](https://docs.sayu-bot.com/Advance/WebConsole.html)**：集成网页控制台，可以通过WEB直接操作**插件数据库/配置文件/检索日志/权限控制/数据统计/批量发送** 等超多操作
-- 📄 **高度统一**：统一**所有插件**的[插件前缀](https://docs.sayu-bot.com/CodePlugins/PluginsPrefix.html)/[配置管理](https://docs.sayu-bot.com/CodePlugins/PluginsConfig.html)/[帮助图生成](https://docs.sayu-bot.com/CodePlugins/PluginsHelp.html)/权限控制/[数据库写入](https://docs.sayu-bot.com/CodePlugins/PluginsDataBase.html)/[订阅消息](https://docs.sayu-bot.com/CodePlugins/Subscribe.html)，所有插件编写常见方法一应俱全，插件作者可通过简单的**继承重写**实现**高度统一**的逻辑
-- 💻 **多元适配**：借助上游Bot (NoneBot2 / Koishi / YunzaiBot) 适配，支持QQ/QQ频道/微信/Tg/Discord/飞书/KOOK/DODO/OneBot v11(v12)等多个平台，做到**一套业务逻辑，多个平台支持**！
-- 🚀 **作为插件**：该项目**不能独立使用**，作为**上游Bot (NoneBot2 / Koishi / YunzaiBot)** 的插件使用，无需迁移原本Bot，保留之前全部的功能，便于充分扩展
-- 🛠 **内置命令**：借助内置命令，轻松完成**重启/状态/安装插件/更新插件/更新依赖**等操作
-- 📝 **帮助系统**：通过统一适配，可按照不同**权限输出**不同帮助，并支持插件的**二级菜单注册**至主帮助目录，并支持在帮助界面使用不同的**自定义前缀**
+| 配置项 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| 地址（`IP`） | `string` | `localhost` | core 的地址，两台机器时改成 core 的实际 IP |
+| 端口（`PORT`） | `string` | `8765` | core 的端口 |
+| 机器人标识（`BOT_ID`） | `string` | `AstrBot` | 向 core 注册自身的标识，多开时区分 |
+| 鉴权 Token（`WS_TOKEN`） | `string` | 空 | core 开启鉴权时填同一个值 |
+| 最大重试次数（`MAX_RETRY_TIMES`） | `int` | `30` | 断线后的重试上限，`-1` 为无限重试 |
 
-<details><summary>主菜单帮助示例</summary><p>
-<a><img src="https://s2.loli.net/2025/02/07/glxaJyS6325zvbG.jpg"></a>
-</p></details>
+### 消息转发
 
-## 感谢
+| 配置项 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| 只转发命中前缀的消息（`GSCORE_ONLY_PREFIXES_STRICT`） | `bool` | `false` | 打开后**只**转发命中前缀的消息，其余交回 AstrBot |
+| 转发前缀（`GSCORE_ONLY_PREFIXES`） | `list` | 空 | 判定为 core 指令的前缀，如 `core`、`gs`、`sr`、`ww`；纯前缀匹配、忽略大小写 |
 
-- 本项目仅供学习使用，请勿用于商业用途
-- 基于 [KimigaiiWuyi](https://github.com/KimigaiiWuyi) 的 [astrbot_plugin_gscore_adapter](https://github.com/KimigaiiWuyi/astrbot_plugin_gscore_adapter) 二次开发，沿用其 GPL-3.0 许可
-- [GPL-3.0 License](https://github.com/Genshin-bots/gsuid_core/blob/master/LICENSE)
+### QQ 官方机器人身份映射
+
+整组默认折叠，不开也不影响其它功能——官方机器人消息按 OpenID 走。
+
+<details>
+<summary>官方机器人身份映射（5 项）</summary>
+
+| 配置项 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| 解析真实 QQ / 群号（`OFFICIAL_RESOLVE_IDENTITY`） | `bool` | `true` | 把官方机器人的 OpenID 换成真实 QQ / 群号 |
+| 未绑定自动回退（`OFFICIAL_IDENTITY_FALLBACK`） | `bool` | `true` | 切换后 core 回「未绑定」时，改用 OpenID 重试一次 |
+| 未绑定关键词（`OFFICIAL_FALLBACK_PATTERNS`） | `list` | `未绑定`、`尚未绑定`、`请先绑定`、`绑定uid`、`not bound`、`bind first` | 命中任一即触发回退；插件文案不同时补充 |
+| 不回退的指令前缀（`OFFICIAL_FALLBACK_DENY_PREFIXES`） | `list` | `绑定`、`切换`、`删除`、`解绑`、`签到` | 这些指令不做回退，避免重复执行 |
+| 回退缓存时长（`OFFICIAL_FALLBACK_TTL`） | `int` | `600` | 回退命中后，该用户多久内直接按 OpenID 上报（秒） |
+
+</details>
+
+## 其它
+
+### 相关文档
+
+- [早柚核心文档首页](https://docs.sayu-bot.com/)
+- [快速开始：安装 core](https://docs.sayu-bot.com/Started/InstallCore.html)
+- [core 支持的平台适配器](https://docs.sayu-bot.com/LinkBots/AdapterList.html)
+- [core 插件市场](https://docs.sayu-bot.com/PluginsList.html)
+- 官方机器人身份解析还需要 [QQ 官机增强](https://github.com/Railgun19457/astrbot_plugin_qq_official_plus)
+
+### 升级说明
+
+配置按「连接设置 / 消息转发 / QQ 官方机器人身份映射」分组后，**从旧版本升级需要重新填写连接参数（IP、PORT、WS_TOKEN 等）**：AstrBot 会按新的配置结构重建配置，旧值不会自动带过来。降级回旧版本同样会重置配置。
+
+### 常见问题
+
+- **官方机器人下「我的绑定怎么没了」**：身份解析会把消息转到真实 QQ / 群号下，历史数据仍在原来的 OpenID 名下。可以先用 `OFFICIAL_IDENTITY_FALLBACK` 让插件自动回退，或把 `OFFICIAL_RESOLVE_IDENTITY` 关掉。
+- **官机消息第一条回复变慢了**：身份解析失败回退时，同一条消息会被重试一次，之后一段时间内该用户直接按 OpenID 走，不再变慢。
+- **命中前缀的消息 AstrBot 还在回答**：确认前缀写在了 `GSCORE_ONLY_PREFIXES` 里，且没有开 `GSCORE_ONLY_PREFIXES_STRICT` 导致反向行为。
+
+### 鸣谢
+
+基于 [KimigaiiWuyi](https://github.com/KimigaiiWuyi) 的 [astrbot_plugin_gscore_adapter](https://github.com/KimigaiiWuyi/astrbot_plugin_gscore_adapter) 二次开发，沿用原项目许可（详见 `LICENSE`）。本项目仅供学习使用，请勿用于商业用途。
