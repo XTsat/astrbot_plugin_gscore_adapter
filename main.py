@@ -144,6 +144,10 @@ class GsCoreAdapter(Star):
         self.GSCORE_ONLY_PREFIXES_STRICT: bool = _cfg_bool(
             config, "GSCORE_ONLY_PREFIXES_STRICT", False
         )
+        # 官机身份解析总开关: 关掉即一律按 OpenID 上报(旧口径), 不查映射不切命名空间
+        self.OFFICIAL_RESOLVE_IDENTITY: bool = _cfg_bool(
+            config, "OFFICIAL_RESOLVE_IDENTITY", True
+        )
 
         self.temp_dir: Path = StarTools.get_data_dir(PLUGIN_NAME) / "temp"
         self.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -641,8 +645,9 @@ class GsCoreAdapter(Star):
             # 与 _report_message 保持同一口径, 否则 core 匹配不上 bot_self_id
             bot_self_id = event.get_platform_id() or event.get_self_id()
             if value in QQ_OFFICIAL_PLATFORMS or value == event.get_self_id():
+                # "@机器人自身" 与身份解析无关, 始终回填(否则会污染 event.at)
                 return [GsMessage(type="at", data=bot_self_id)]
-            if value != "all":
+            if self.OFFICIAL_RESOLVE_IDENTITY and value != "all":
                 cache_key = ("at", bot_self_id, value)
                 cached = self._cache_get(cache_key)
                 if cached is not _MISS:
@@ -788,12 +793,15 @@ class GsCoreAdapter(Star):
     async def _get_qq_official_api(self):
         """获取 QQ 官机增强插件暴露的 qq-official-api 服务句柄.
 
-        未安装或未启用该插件时返回 None, 调用方回退到原始 OpenID. 先用同步的
-        ``probe`` 探一下, 缺失时不必靠 require 抛异常(每条消息都会走到这里).
+        未安装/未启用该插件, 或 ``OFFICIAL_RESOLVE_IDENTITY`` 关闭时返回 None,
+        调用方回退到原始 OpenID. 先用同步的 ``probe`` 探一下, 缺失时不必靠
+        require 抛异常(每条消息都会走到这里).
 
         Returns:
-            服务句柄; 服务不可用时为 None.
+            服务句柄; 服务不可用或已关闭解析时为 None.
         """
+        if not self.OFFICIAL_RESOLVE_IDENTITY:
+            return None
         registry = getattr(self.context, "service", None)
         if registry is None:
             return None
@@ -838,6 +846,9 @@ class GsCoreAdapter(Star):
         Returns:
             ``(用户 QQ 号, 群 QQ 号)``, 任一项无已确认映射时为 None.
         """
+        if not self.OFFICIAL_RESOLVE_IDENTITY:
+            return None, None
+
         sender_openid = str(event.get_sender_id() or "").strip()
         group_openid = str(event.get_group_id() or "").strip()
 

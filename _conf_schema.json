@@ -40,5 +40,11 @@
         "type": "int",
         "hint": "默认30次，-1为无限重试",
         "default": 30
+    },
+    "OFFICIAL_RESOLVE_IDENTITY": {
+        "description": "QQ官方机器人身份解析为真实QQ",
+        "type": "bool",
+        "hint": "开启后若装有QQ官机增强插件且该用户/群已确认映射，则按真实QQ/群号上报GsCore并复用onebot绑定；关闭则一律按OpenID上报（旧口径）",
+        "default": true
     }
 }

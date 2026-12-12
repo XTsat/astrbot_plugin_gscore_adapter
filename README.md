@@ -18,7 +18,11 @@
   - 打开后只有命中前缀的消息转发给 GsCore，其余消息不转发。
 - `GSCORE_ONLY_PREFIXES`：拦截 AstrBot 回复的触发前缀，示例 `["core", "gs", "sr", "zzz", "ww"]`。
   - 当用户消息文本命中这些前缀时，消息仅会发送给 GsCore，并显式调用 `event.stop_event()` 阻断后续 LLM 流程。
-  - 匹配规则是**纯前缀匹配**（忽略大小写）。
+  - 匹配规则是**纯前缀匹配**（忽略大小写）：`wwmr`、`wwmr签到`、`wwmr1` 都算命中。
+- `OFFICIAL_RESOLVE_IDENTITY`：QQ 官方机器人身份解析，默认 `true`。
+  - 若已安装 [QQ 官机增强](https://github.com/Railgun19457/astrbot_plugin_qq_official_plus) 且管理员已在其面板确认用户/群的 `OpenID → QQ` 映射，则官机消息按**真实 QQ / 群号 + `bot_id=onebot`** 上报 core，复用 onebot 侧已有绑定。
+  - 关闭后一律按 OpenID 上报（`bot_id=qq_official`）。
+  - **老用户的历史数据在 `bot_id=qq_official` 命名空间下，切换后会查不到**，需要另行迁移，或保持关闭。
 
 ## v0.5.0 新特性
 
