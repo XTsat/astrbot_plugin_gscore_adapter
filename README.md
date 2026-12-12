@@ -1,4 +1,4 @@
-# ⚙️ astrbot_plugin_gscore_adapter v0.5.8
+# ⚙️ astrbot_plugin_gscore_adapter v0.6.0
 
 > [!IMPORTANT]  
 > 请注意！该插件并不能开箱即用，你还需要完成Core的安装和配置！！
@@ -60,5 +60,5 @@
 ## 感谢
 
 - 本项目仅供学习使用，请勿用于商业用途
-- [爱发电](https://afdian.com/a/KimigaiiWuyi)
-- [GPL-3.0 License](https://github.com/Genshin-bots/gsuid_core/blob/master/LICENSE) ©[@KimigaiiWuyi](https://github.com/KimigaiiWuyi)
+- 基于 [KimigaiiWuyi](https://github.com/KimigaiiWuyi) 的 [astrbot_plugin_gscore_adapter](https://github.com/KimigaiiWuyi/astrbot_plugin_gscore_adapter) 二次开发，沿用其 GPL-3.0 许可
+- [GPL-3.0 License](https://github.com/Genshin-bots/gsuid_core/blob/master/LICENSE)
