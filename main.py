@@ -969,6 +969,51 @@ class GsCoreAdapter(Star):
             f"[GsCore] 官机身份已解析, 按 bot_id=onebot 上报以复用 onebot 绑定: {detail}"
         )
 
+    def _platform_appid(self, platform_id: str) -> str:
+        """从平台实例上取 QQ 官方机器人的 AppID(取不到返回空串).
+
+        官机头像 URL ``q.qlogo.cn/qqapp/{AppID}/{OpenID}/100`` 的第二段是
+        **AppID**, 不是 ``event.get_self_id()``(那在群里是机器人 openid, 私聊
+        是 ``unknown_selfid``)。两个官机适配器都保存了 ``self.appid``。
+        """
+        platform = self.context.get_platform_inst(platform_id) if platform_id else None
+        if platform is None:
+            return ""
+        appid = getattr(platform, "appid", "")
+        if appid:
+            return str(appid)
+        config = getattr(platform, "config", None)
+        if isinstance(config, dict):
+            return str(config.get("appid") or "")
+        return ""
+
+    def _official_avatar(
+        self, event: AstrMessageEvent, platform_id: str, sender_qq: str | None
+    ) -> str:
+        """取 QQ 官方机器人消息的头像 URL.
+
+        依次尝试: 已解析的真实 QQ -> 平台自带的 sender_avatar -> AppID+OpenID
+        的官机头像接口 -> 空串(宁可不显示, 也不要拼一条必然 404 的链).
+
+        Args:
+            event: 当前消息事件.
+            platform_id: 平台实例 id.
+            sender_qq: 已解析的真实 QQ 号(可能为 None).
+
+        Returns:
+            头像 URL; 无法确定时为空串.
+        """
+        if sender_qq:
+            return f"https://q1.qlogo.cn/g?b=qq&nk={sender_qq}&s=640"
+        extra = event.get_extra("sender_avatar")
+        if isinstance(extra, str) and extra.startswith(("http://", "https://")):
+            return extra
+        appid = self._platform_appid(platform_id)
+        sender_openid = str(event.get_sender_id() or "")
+        if appid and sender_openid:
+            return f"https://q.qlogo.cn/qqapp/{appid}/{sender_openid}/100"
+        return ""
+
     async def _report_message(
         self,
         event: AstrMessageEvent,
@@ -1021,12 +1066,7 @@ class GsCoreAdapter(Star):
                     f"[GsCore] 群 {group_openid} 暂无已确认的 OpenID→群号映射, 该群消息仍按 "
                     "OpenID 上报; 请在 QQ 官机增强面板完成群配对",
                 )
-            # 头像只要用户已解析就用真实 QQ 头像, 与是否切命名空间无关
-            avatar = (
-                f"https://q1.qlogo.cn/g?b=qq&nk={sender_qq}&s=640"
-                if sender_qq
-                else f"https://q.qlogo.cn/qqapp/{self_id}/{event.get_sender_id()}/100"
-            )
+            avatar = self._official_avatar(event, platform_id, sender_qq)
         elif pn == "aiocqhttp":
             avatar = f"https://q1.qlogo.cn/g?b=qq&nk={user_id}&s=640"
 
