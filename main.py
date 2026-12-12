@@ -65,20 +65,7 @@ _UNRESOLVED_WARN_INTERVAL = 600.0
 _UNRESOLVED_WARN_MAX = 256
 # 身份归属审计表容量(记录每个 openid 最近一次被解析成的 QQ)
 _AUDIT_MAX = 512
-# 身份回退: 出站回复命中这些文案即认为"该身份没有绑定", 用 OpenID 重试一次
-_FALLBACK_DEFAULT_PATTERNS = (
-    "未绑定",
-    "尚未绑定",
-    "请先绑定",
-    "绑定uid",
-    "绑定 uid",
-    "not bound",
-    "bind first",
-)
-# 这些前缀的指令不参与回退(避免重复执行写操作)
-_FALLBACK_DEFAULT_DENY_PREFIXES = ("绑定", "切换", "删除", "解绑", "签到")
-# 回退命中后该 openid 直接按 OpenID 上报的时长
-_FALLBACK_DEFAULT_TTL = 600
+# 身份回退: 判定文案与豁免前缀都在配置里(默认值即内置集合), 这里只留内部调参
 _FALLBACK_PENDING_MAX = 256
 # 一条消息从上报到 core 首次回复的等待窗口
 _FALLBACK_WINDOW = 60.0
@@ -98,15 +85,29 @@ class _PendingFallback:
     state: str = "awaiting"
 
 
+def _cfg_get(config: AstrBotConfig, key: str, default: object = None) -> object:
+    """按 ``分组.键`` 或裸键读取配置项; 分组缺失时返回默认值."""
+    if "." not in key:
+        return config.get(key, default)
+    node: object = config
+    for part in key.split("."):
+        if not isinstance(node, dict):
+            return default
+        node = node.get(part)
+        if node is None:
+            return default
+    return node
+
+
 def _cfg_str(config: AstrBotConfig, key: str, default: str) -> str:
     """从配置读取字符串项; AstrBotConfig 为弱类型 dict, 统一收窄为 str."""
-    val = config.get(key)
+    val = _cfg_get(config, key)
     return str(val) if val is not None else default
 
 
 def _cfg_int(config: AstrBotConfig, key: str, default: int) -> int:
     """从配置读取整数项; 非法值回退默认值."""
-    val = config.get(key)
+    val = _cfg_get(config, key)
     if val is None:
         return default
     try:
@@ -117,7 +118,7 @@ def _cfg_int(config: AstrBotConfig, key: str, default: int) -> int:
 
 def _cfg_bool(config: AstrBotConfig, key: str, default: bool) -> bool:
     """从配置读取布尔项; WebUI 可能存成字符串, 统一收窄."""
-    val = config.get(key)
+    val = _cfg_get(config, key)
     if isinstance(val, bool):
         return val
     if isinstance(val, str):
@@ -129,10 +130,54 @@ def _cfg_bool(config: AstrBotConfig, key: str, default: bool) -> bool:
 
 def _cfg_str_list(config: AstrBotConfig, key: str) -> list[str]:
     """从配置读取字符串列表项, 过滤空串与非字符串元素."""
-    val = config.get(key)
+    val = _cfg_get(config, key)
     if not isinstance(val, list):
         return []
     return [item for item in val if isinstance(item, str) and item]
+
+
+# 旧版扁平键 → 分组路径(升级时一次性搬运, 避免用户配置被默认值覆盖)
+_LEGACY_KEY_PATHS: dict[str, str] = {
+    "IP": "connection.IP",
+    "PORT": "connection.PORT",
+    "BOT_ID": "connection.BOT_ID",
+    "WS_TOKEN": "connection.WS_TOKEN",
+    "MAX_RETRY_TIMES": "connection.MAX_RETRY_TIMES",
+    "GSCORE_ONLY_PREFIXES_STRICT": "forwarding.GSCORE_ONLY_PREFIXES_STRICT",
+    "GSCORE_ONLY_PREFIXES": "forwarding.GSCORE_ONLY_PREFIXES",
+    "OFFICIAL_RESOLVE_IDENTITY": "official.OFFICIAL_RESOLVE_IDENTITY",
+    "OFFICIAL_IDENTITY_FALLBACK": "official.OFFICIAL_IDENTITY_FALLBACK",
+    "OFFICIAL_FALLBACK_PATTERNS": "official.OFFICIAL_FALLBACK_PATTERNS",
+    "OFFICIAL_FALLBACK_DENY_PREFIXES": "official.OFFICIAL_FALLBACK_DENY_PREFIXES",
+    "OFFICIAL_FALLBACK_TTL": "official.OFFICIAL_FALLBACK_TTL",
+}
+
+
+def _migrate_grouped_config(config: AstrBotConfig) -> None:
+    """把旧版扁平配置搬进分组, 搬完删除旧键并落盘.
+
+    配置改成分组后, 框架只会按新 schema 写入分组默认值, 旧扁平键里的用户设置
+    就成了孤儿; 这里用旧值覆盖分组里的默认值, 保证升级后连接参数不丢.
+    """
+    moved = False
+    for flat, path in _LEGACY_KEY_PATHS.items():
+        if flat not in config:
+            continue
+        value = config.pop(flat)
+        group, key = path.split(".", 1)
+        bucket = config.get(group)
+        if not isinstance(bucket, dict):
+            bucket = {}
+            config[group] = bucket
+        bucket[key] = value
+        moved = True
+    if not moved:
+        return
+    try:
+        config.save_config()
+        logger.info("[GsCore] 已把旧版扁平配置迁移到分组(connection/forwarding/official)")
+    except Exception as exc:  # noqa: BLE001 - 落盘失败不影响本次运行
+        logger.warning(f"[GsCore] 配置分组迁移写盘失败, 本次仍按迁移结果运行: {exc}")
 
 
 def _onebot_temp_group_id(event: AstrMessageEvent) -> str:
@@ -169,15 +214,17 @@ class GsCoreAdapter(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
         self.config: AstrBotConfig = config
+        # 配置已按 connection/forwarding/official 分组, 先把旧扁平键搬进来
+        _migrate_grouped_config(config)
         self.GSCORE_ONLY_PREFIXES: list[str] = _cfg_str_list(
-            config, "GSCORE_ONLY_PREFIXES"
+            config, "forwarding.GSCORE_ONLY_PREFIXES"
         )
         self.GSCORE_ONLY_PREFIXES_STRICT: bool = _cfg_bool(
-            config, "GSCORE_ONLY_PREFIXES_STRICT", False
+            config, "forwarding.GSCORE_ONLY_PREFIXES_STRICT", False
         )
         # 官机身份解析总开关: 关掉即一律按 OpenID 上报, 不查映射不切命名空间
         self.OFFICIAL_RESOLVE_IDENTITY: bool = _cfg_bool(
-            config, "OFFICIAL_RESOLVE_IDENTITY", True
+            config, "official.OFFICIAL_RESOLVE_IDENTITY", True
         )
 
         self.temp_dir: Path = StarTools.get_data_dir(PLUGIN_NAME) / "temp"
@@ -193,26 +240,20 @@ class GsCoreAdapter(Star):
 
         # 身份回退: core 回"未绑定"时改用 OpenID 重试一次
         self.OFFICIAL_IDENTITY_FALLBACK: bool = _cfg_bool(
-            config, "OFFICIAL_IDENTITY_FALLBACK", True
+            config, "official.OFFICIAL_IDENTITY_FALLBACK", True
         )
         self._fallback_patterns: tuple[str, ...] = tuple(
             p.lower()
-            for p in (
-                _cfg_str_list(config, "OFFICIAL_FALLBACK_PATTERNS")
-                or _FALLBACK_DEFAULT_PATTERNS
-            )
+            for p in _cfg_str_list(config, "official.OFFICIAL_FALLBACK_PATTERNS")
             if p
         )
         self._fallback_deny: tuple[str, ...] = tuple(
             p
-            for p in (
-                _cfg_str_list(config, "OFFICIAL_FALLBACK_DENY_PREFIXES")
-                or _FALLBACK_DEFAULT_DENY_PREFIXES
-            )
+            for p in _cfg_str_list(config, "official.OFFICIAL_FALLBACK_DENY_PREFIXES")
             if p
         )
         self._fallback_ttl: float = float(
-            _cfg_int(config, "OFFICIAL_FALLBACK_TTL", _FALLBACK_DEFAULT_TTL)
+            _cfg_int(config, "official.OFFICIAL_FALLBACK_TTL", 600)
         )
         self._fallback_pending: dict[tuple[str, str], _PendingFallback] = {}
         self._fallback_cache: dict[tuple[str, str], float] = {}
@@ -220,11 +261,11 @@ class GsCoreAdapter(Star):
 
         self.client: GsClient = GsClient(
             context,
-            bot_id=_cfg_str(config, "BOT_ID", "AstrBot"),
-            host=_cfg_str(config, "IP", "localhost"),
-            port=_cfg_str(config, "PORT", "8765"),
-            ws_token=_cfg_str(config, "WS_TOKEN", ""),
-            max_retry=_cfg_int(config, "MAX_RETRY_TIMES", 30),
+            bot_id=_cfg_str(config, "connection.BOT_ID", "AstrBot"),
+            host=_cfg_str(config, "connection.IP", "localhost"),
+            port=_cfg_str(config, "connection.PORT", "8765"),
+            ws_token=_cfg_str(config, "connection.WS_TOKEN", ""),
+            max_retry=_cfg_int(config, "connection.MAX_RETRY_TIMES", 30),
             temp_dir=self.temp_dir,
         )
         # 下发前的拦截钩子: 命中"未绑定"回复时改走 OpenID 重试
@@ -1251,7 +1292,7 @@ class GsCoreAdapter(Star):
         await self.client.report(msg)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("连接core", alias={"链接core"})
+    @filter.command("连接 core", alias={"连接core", "链接 core", "链接core"})
     async def connect_core(
         self, event: AstrMessageEvent
     ) -> AsyncGenerator[MessageEventResult, None]:

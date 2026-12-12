@@ -25,7 +25,12 @@
   - **老用户的历史数据在 `bot_id=qq_official` 命名空间下，切换后会查不到**，需要另行迁移，或保持关闭。
 - `OFFICIAL_IDENTITY_FALLBACK`：切换身份后 core 回「未绑定」时自动回退，默认 `true`。
   - 拦下那条「未绑定」回复，改用 OpenID 身份把同一条消息重试一次，`OFFICIAL_FALLBACK_TTL` 秒内该用户不再尝试切换（因此只有首条消息会多花一点时间）。
-  - 判定关键词 `OFFICIAL_FALLBACK_PATTERNS`、豁免前缀 `OFFICIAL_FALLBACK_DENY_PREFIXES` 均可配置，留空使用内置集合。
+  - 判定关键词 `OFFICIAL_FALLBACK_PATTERNS`（默认 `未绑定/尚未绑定/请先绑定/绑定uid/not bound/bind first`）与豁免前缀 `OFFICIAL_FALLBACK_DENY_PREFIXES`（默认 `绑定/切换/删除/解绑/签到`）均可在面板增删。
+
+## 升级说明
+
+- 配置已按 `connection` / `forwarding` / `official` 分组。**从 0.5.9 及更早版本升级时，框架只会按新 schema 重建配置，旧的扁平配置项会被丢弃**，请在升级后重新填写连接参数（IP / PORT / WS_TOKEN 等）。
+- 同理，**降级**回扁平配置的版本也会重置配置，回滚时请一并恢复配置文件。
 
 ## v0.5.0 新特性
 
@@ -33,7 +38,7 @@
 - ✨ **撤回回执（`wait_recall`）**：core 下发的 `MessageSend.echo` 非空时，发送完成后回传 `recall_message_id` 回执，插件侧 `await bot.send(msg, wait_recall=True)` 可拿到平台真实消息 id。aiocqhttp 平台直发并捕获真实 `message_id`；其余平台回执 `id=None`（core 立即结算，不会空等超时）。
 - ✨ **主动撤回（`bot.unsend`）**：处理 core 下发的 `excute_delete_message` 控制包，支持 aiocqhttp / telegram / lark / discord 平台撤回。
 - ✨ **禁言（`bot.ban`）**：处理 core 下发的 `excute_ban_user` 段，支持 aiocqhttp 平台（`duration=0` 解除禁言）。
-- ✨ **管理员命令** `/连接core`（别名 `/链接core`）：手动重连 core。
+- ✨ **管理员命令** `/连接 core`（别名 `/连接core`、`/链接core`）：手动重连 core。
 - ♻️ **结构重构**：连接生命周期独立为 `client.py`（统一监督循环，断连暂存消息、重连补发），下发与控制包处理独立为 `send_utils.py`，元事件映射独立为 `meta_event.py`；插件加载即自动连接 core，卸载/重载时优雅断开；临时文件改存 `data/plugin_data/astrbot_plugin_gscore_adapter/temp` 并在启动时自动清理。
 
 ## 优点&特色

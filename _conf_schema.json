@@ -1,74 +1,106 @@
 {
-    "IP": {
-        "description": "链接至GsCore的IP地址",
-        "type": "string",
-        "hint": "默认应为127.0.0.1或localhost",
-        "default": "localhost"
+    "connection": {
+        "description": "连接设置",
+        "type": "object",
+        "items": {
+            "IP": {
+                "description": "链接至 GsCore 的 IP 地址",
+                "type": "string",
+                "hint": "默认应为 127.0.0.1 或 localhost",
+                "default": "localhost"
+            },
+            "PORT": {
+                "description": "链接至 GsCore 的端口",
+                "type": "string",
+                "hint": "默认应为8765",
+                "default": "8765"
+            },
+            "BOT_ID": {
+                "description": "向 GsCore 注册自身的 Bot",
+                "type": "string",
+                "hint": "默认应为 AstrBot",
+                "default": "AstrBot"
+            },
+            "WS_TOKEN": {
+                "description": "连接 Core 的 WsToken",
+                "type": "string",
+                "hint": "Core 的 WsToken",
+                "default": ""
+            },
+            "MAX_RETRY_TIMES": {
+                "description": "GsCore 连接断开后的最大重试次数",
+                "type": "int",
+                "hint": "默认 30 次，-1 为无限重试",
+                "default": 30
+            }
+        }
     },
-    "PORT": {
-        "description": "链接至GsCore的端口",
-        "type": "string",
-        "hint": "默认应为8765",
-        "default": "8765"
+    "forwarding": {
+        "description": "消息转发",
+        "type": "object",
+        "items": {
+            "GSCORE_ONLY_PREFIXES_STRICT": {
+                "description": "仅转发命中前缀的消息",
+                "type": "bool",
+                "hint": "打开后只有命中前缀的消息转发给 GsCore，其余消息不转发",
+                "default": false
+            },
+            "GSCORE_ONLY_PREFIXES": {
+                "description": "拦截 AstrBot 回复的触发前缀",
+                "type": "list",
+                "hint": "例如: core, gs, sr, zzz, ww，每条输入后回车",
+                "default": []
+            }
+        }
     },
-    "BOT_ID": {
-        "description": "向GsCore注册自身的Bot",
-        "type": "string",
-        "hint": "默认应为AstrBot",
-        "default": "AstrBot"
-    },
-    "WS_TOKEN": {
-        "description": "连接Core的WsToken",
-        "type": "string",
-        "hint": "WsToken",
-        "default": ""
-    },
-    "GSCORE_ONLY_PREFIXES_STRICT": {
-        "description": "仅转发命中前缀的消息",
-        "type": "bool",
-        "hint": "打开后只有命中前缀的消息转发给GsCore，其余消息不转发",
-        "default": false
-    },
-    "GSCORE_ONLY_PREFIXES": {
-        "description": "拦截AstrBot回复的触发前缀",
-        "type": "list",
-        "hint": "例如: core, gs, sr, zzz, ww，每条输入后回车",
-        "default": []
-    },
-    "MAX_RETRY_TIMES": {
-        "description": "GsCore连接断开后的最大重试次数",
-        "type": "int",
-        "hint": "默认30次，-1为无限重试",
-        "default": 30
-    },
-    "OFFICIAL_RESOLVE_IDENTITY": {
-        "description": "QQ官方机器人身份解析为真实QQ",
-        "type": "bool",
-        "hint": "开启后，若已安装 QQ官机增强 且管理员已在其面板确认该用户/群的 OpenID→QQ 映射（映射由该插件提供），则按真实QQ/群号上报GsCore并复用onebot绑定；关闭则一律按OpenID上报。插件仓库：https://github.com/Railgun19457/astrbot_plugin_qq_official_plus",
-        "default": true
-    },
-    "OFFICIAL_IDENTITY_FALLBACK": {
-        "description": "官机身份切换失败时自动回退OpenID",
-        "type": "bool",
-        "hint": "开启后若core回复“未绑定”类提示，会拦下该回复并用OpenID重试一次；首条消息可能多花一点时间。",
-        "default": true
-    },
-    "OFFICIAL_FALLBACK_PATTERNS": {
-        "description": "判定“未绑定”的关键词",
-        "type": "list",
-        "hint": "命中任一关键词即回退；留空用内置：未绑定/尚未绑定/请先绑定/绑定uid/not bound/bind first",
-        "default": []
-    },
-    "OFFICIAL_FALLBACK_DENY_PREFIXES": {
-        "description": "不参与回退的指令前缀",
-        "type": "list",
-        "hint": "这些前缀开头的消息不做回退，避免写操作被执行两次；留空用内置：绑定/切换/删除/解绑/签到",
-        "default": []
-    },
-    "OFFICIAL_FALLBACK_TTL": {
-        "description": "回退命中后直接按OpenID上报的时长",
-        "type": "int",
-        "hint": "单位秒，默认600；期间该openid不再尝试切换身份",
-        "default": 600
+    "official": {
+        "description": "QQ 官方机器人身份映射",
+        "type": "object",
+        "items": {
+            "OFFICIAL_RESOLVE_IDENTITY": {
+                "description": "QQ 官方机器人身份解析为真实 QQ",
+                "type": "bool",
+                "hint": "开启后，若已安装 QQ 官机增强 且管理员已在其面板确认该用户/群的 OpenID→QQ 映射（映射由该插件提供），则按真实 QQ/群号上报 GsCore 并复用 onebot 绑定；关闭则一律按 OpenID 上报。插件仓库：https://github.com/Railgun19457/astrbot_plugin_qq_official_plus",
+                "default": true
+            },
+            "OFFICIAL_IDENTITY_FALLBACK": {
+                "description": "官机身份切换失败时自动回退 OpenID",
+                "type": "bool",
+                "hint": "开启后若 core 回复“未绑定”类提示，会拦下该回复并用 OpenID 重试一次；首条消息可能多花一点时间。",
+                "default": true
+            },
+            "OFFICIAL_FALLBACK_PATTERNS": {
+                "description": "判定“未绑定”的关键词",
+                "type": "list",
+                "hint": "core 回复命中任一关键词即回退；可增删（例如插件文案不同时补充），清空则不做回退判定",
+                "default": [
+                    "未绑定",
+                    "尚未绑定",
+                    "请先绑定",
+                    "绑定uid",
+                    "not bound",
+                    "bind first"
+                ]
+            },
+            "OFFICIAL_FALLBACK_DENY_PREFIXES": {
+                "description": "不参与回退的指令前缀",
+                "type": "list",
+                "hint": "这些前缀开头的消息不做回退，避免写操作被执行两次；可增删，清空则不做前缀豁免",
+                "default": [
+                    "绑定",
+                    "切换",
+                    "删除",
+                    "解绑",
+                    "签到"
+                ]
+            },
+            "OFFICIAL_FALLBACK_TTL": {
+                "description": "回退命中后直接按 OpenID 上报的时长",
+                "type": "int",
+                "hint": "单位秒，默认 600；期间该 openid 不再尝试切换身份",
+                "default": 600
+            }
+        },
+        "collapsed": true
     }
 }
