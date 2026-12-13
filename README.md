@@ -55,18 +55,9 @@
 
 整组默认折叠，不开也不影响其它功能——官方机器人消息按 OpenID 走。
 
-<details>
-<summary>官方机器人身份映射（5 项）</summary>
-
 | 配置项 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| 解析真实 QQ / 群号（`OFFICIAL_RESOLVE_IDENTITY`） | `bool` | `true` | 把官方机器人的 OpenID 换成真实 QQ / 群号 |
-| 未绑定自动回退（`OFFICIAL_IDENTITY_FALLBACK`） | `bool` | `true` | 切换后 core 回「未绑定」时，改用 OpenID 重试一次 |
-| 未绑定关键词（`OFFICIAL_FALLBACK_PATTERNS`） | `list` | `未绑定`、`尚未绑定`、`请先绑定`、`绑定uid`、`not bound`、`bind first` | 命中任一即触发回退；插件文案不同时补充 |
-| 不回退的指令前缀（`OFFICIAL_FALLBACK_DENY_PREFIXES`） | `list` | `绑定`、`切换`、`删除`、`解绑`、`签到` | 这些指令不做回退，避免重复执行 |
-| 回退缓存时长（`OFFICIAL_FALLBACK_TTL`） | `int` | `600` | 回退命中后，该用户多久内直接按 OpenID 上报（秒） |
-
-</details>
+| 解析真实 QQ / 群号（`OFFICIAL_RESOLVE_IDENTITY`） | `bool` | `true` | 有管理员确认的 OpenID→QQ / 群号映射时，按真实 QQ / 群号上报 core（复用 onebot 绑定）；关闭或没有映射则按 OpenID 上报。不再自动回退成 OpenID |
 
 ## 其它
 
@@ -84,8 +75,8 @@
 
 ### 常见问题
 
-- **官方机器人下「我的绑定怎么没了」**：身份解析会把消息转到真实 QQ / 群号下，历史数据仍在原来的 OpenID 名下。可以先用 `OFFICIAL_IDENTITY_FALLBACK` 让插件自动回退，或把 `OFFICIAL_RESOLVE_IDENTITY` 关掉。
-- **官机消息第一条回复变慢了**：身份解析失败回退时，同一条消息会被重试一次，之后一段时间内该用户直接按 OpenID 走，不再变慢。
+- **官方机器人下「我的绑定怎么没了」**：身份解析会把官机消息转到真实 QQ / 群号名下；只绑在 OpenID 名下的老数据不会自动迁移，需要在真实 QQ 下重新绑定一次（或临时关掉 `OFFICIAL_RESOLVE_IDENTITY` 继续用 OpenID）。
+- **官机消息显示的还是 OpenID**：说明这个用户/群没有在 QQ 官机增强面板确认映射（或群未配对），此时按 OpenID 上报；去面板确认映射即可。
 - **命中前缀的消息 AstrBot 还在回答**：确认前缀写在了 `GSCORE_ONLY_PREFIXES` 里，且没有开 `GSCORE_ONLY_PREFIXES_STRICT` 导致反向行为。
 
 ### 鸣谢

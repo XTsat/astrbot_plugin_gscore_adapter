@@ -62,43 +62,6 @@
                 "type": "bool",
                 "hint": "开启后，若已安装 QQ 官机增强 且管理员已在其面板确认该用户/群的 OpenID→QQ 映射（映射由该插件提供），则按真实 QQ/群号上报 GsCore 并复用 onebot 绑定；关闭则一律按 OpenID 上报。插件仓库：https://github.com/Railgun19457/astrbot_plugin_qq_official_plus",
                 "default": true
-            },
-            "OFFICIAL_IDENTITY_FALLBACK": {
-                "description": "官机身份切换失败时自动回退 OpenID",
-                "type": "bool",
-                "hint": "开启后若 core 回复“未绑定”类提示，会拦下该回复并用 OpenID 重试一次；首条消息可能多花一点时间。",
-                "default": true
-            },
-            "OFFICIAL_FALLBACK_PATTERNS": {
-                "description": "判定“未绑定”的关键词",
-                "type": "list",
-                "hint": "core 回复命中任一关键词即回退；可增删（例如插件文案不同时补充），清空则不做回退判定",
-                "default": [
-                    "未绑定",
-                    "尚未绑定",
-                    "请先绑定",
-                    "绑定uid",
-                    "not bound",
-                    "bind first"
-                ]
-            },
-            "OFFICIAL_FALLBACK_DENY_PREFIXES": {
-                "description": "不参与回退的指令前缀",
-                "type": "list",
-                "hint": "这些前缀开头的消息不做回退，避免写操作被执行两次；可增删，清空则不做前缀豁免",
-                "default": [
-                    "绑定",
-                    "切换",
-                    "删除",
-                    "解绑",
-                    "签到"
-                ]
-            },
-            "OFFICIAL_FALLBACK_TTL": {
-                "description": "回退命中后直接按 OpenID 上报的时长",
-                "type": "int",
-                "hint": "单位秒，默认 600；期间该 openid 不再尝试切换身份",
-                "default": 600
             }
         },
         "collapsed": true

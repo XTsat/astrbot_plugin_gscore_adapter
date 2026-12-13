@@ -55,18 +55,9 @@ Settings are grouped into three sections on AstrBot's plugin configuration page.
 
 Collapsed by default and optional — without it, official bot messages simply stay on OpenID.
 
-<details>
-<summary>Official bot identity mapping (5 items)</summary>
-
 | Key | Type | Default | Description |
 |---|---|---|---|
-| Resolve real QQ / group (`OFFICIAL_RESOLVE_IDENTITY`) | `bool` | `true` | Turn the official bot's OpenID into the real QQ / group number |
-| Auto fallback when unbound (`OFFICIAL_IDENTITY_FALLBACK`) | `bool` | `true` | When core answers "not bound" after the switch, retry once with OpenID |
-| Unbound keywords (`OFFICIAL_FALLBACK_PATTERNS`) | `list` | `未绑定`, `尚未绑定`, `请先绑定`, `绑定uid`, `not bound`, `bind first` | Any hit triggers a fallback; extend it if a plugin words it differently |
-| Prefixes that never fall back (`OFFICIAL_FALLBACK_DENY_PREFIXES`) | `list` | `绑定`, `切换`, `删除`, `解绑`, `签到` | Commands starting with these skip the fallback, so nothing runs twice |
-| Fallback cache TTL (`OFFICIAL_FALLBACK_TTL`) | `int` | `600` | For how long (seconds) a user is reported as OpenID directly after a fallback |
-
-</details>
+| Resolve real QQ / group (`OFFICIAL_RESOLVE_IDENTITY`) | `bool` | `true` | With an admin-confirmed OpenID→QQ / group mapping, report under the real QQ / group (reusing OneBot bindings); otherwise stay on OpenID. No automatic OpenID fallback |
 
 ## Other
 
@@ -84,8 +75,8 @@ Configuration is now grouped into Connection / Forwarding / Official bot identit
 
 ### FAQ
 
-- **"My bindings disappeared" on the official bot**: identity resolution moves messages under the real QQ / group number, while old data stays under the OpenID. Let the plugin fall back automatically (`OFFICIAL_IDENTITY_FALLBACK`) or turn `OFFICIAL_RESOLVE_IDENTITY` off.
-- **The first official-bot reply feels slower**: when identity resolution falls back, the same message is retried once; afterwards that user is reported as OpenID directly and stops being slower.
+- **"My bindings disappeared" on the official bot**: messages move under the real QQ / group number; data bound only under the OpenID is not migrated — rebind once under the real QQ (or turn `OFFICIAL_RESOLVE_IDENTITY` off to keep using OpenID).
+- **Official-bot messages still show an OpenID**: the user/group has no confirmed mapping in QQ Official Bot Plus (or the group is not paired); confirm it there and it will use the real QQ.
 - **AstrBot still answers messages matching a prefix**: check the prefix is listed in `GSCORE_ONLY_PREFIXES`, and that `GSCORE_ONLY_PREFIXES_STRICT` is not flipping the behaviour.
 
 ### Credits
