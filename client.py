@@ -251,7 +251,9 @@ class GsClient:
         # 即便上游为复用 onebot 绑定把 bot_id 改成了 onebot, target_id 仍是
         # 真实群号/QQ, 不能当作 group_openid/openid 使用.
         if platform_name in QQ_OFFICIAL_PLATFORMS:
-            session_id = msg.msg_id
+            # 上报侧对"已按真QQ上报"的消息给 msg_id 追加过 "#token"(供未绑定提示
+            # 关联), 这里剥掉还原真实会话 id, 否则查被动锚点/群 openid 会用错值。
+            session_id = msg.msg_id.partition("#")[0]
         elif msg.bot_id in _TARGET_ID_PLATFORMS:
             session_id = msg.target_id
         else:

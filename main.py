@@ -18,6 +18,7 @@ from base64 import b64encode
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any, cast, override
+from uuid import uuid4
 
 import aiofiles
 
@@ -66,6 +67,11 @@ _UNRESOLVED_WARN_MAX = 256
 _AUDIT_MAX = 512
 # 缓存未命中哨兵(与"命中但值为 None"区分)
 _MISS = object()
+# core 回包命中这些词 -> 视为"该身份下没查到数据", 给用户追加一条切换提示
+_UNBOUND_HINTS = ("未绑定", "尚未绑定", "请先绑定", "绑定uid", "not bound", "bind first")
+# 从上报到 core 首帧回复的提示等待窗口(秒)与待提示表容量
+_HINT_WINDOW = 120.0
+_HINT_MAX = 512
 
 
 def _cfg_get(config: AstrBotConfig, key: str, default: object = None) -> object:
@@ -208,6 +214,12 @@ class GsCoreAdapter(Star):
 
         self.temp_dir: Path = StarTools.get_data_dir(PLUGIN_NAME) / "temp"
         self.temp_dir.mkdir(parents=True, exist_ok=True)
+        # 用户显式选择的官机身份(默认按真 QQ), 持久化在插件数据目录, 重启后仍生效
+        self._identity_file: Path = (
+            StarTools.get_data_dir(PLUGIN_NAME) / "identity_override.json"
+        )
+        self._identity_overrides: dict[str, str] = {}
+        self._load_identity_overrides()
 
         # OpenID→QQ 解析结果短 TTL 缓存与告警去重表(见 _cache_get/_warn_once)
         self._resolve_cache: dict[tuple[str, ...], tuple[float, object]] = {}
@@ -216,6 +228,8 @@ class GsCoreAdapter(Star):
         self._audit_seen: dict[str, str] = {}
         # 官机增强服务可用性(仅在状态变化时打日志, 避免每条消息刷屏)
         self._official_api_seen: bool | None = None
+        # "已按真QQ上报、等 core 回复判断是否追加切换提示"的待提示表
+        self._hint_pending: dict[tuple[str, str], float] = {}
 
         self.client: GsClient = GsClient(
             context,
@@ -226,6 +240,8 @@ class GsCoreAdapter(Star):
             max_retry=_cfg_int(config, "connection.MAX_RETRY_TIMES", 30),
             temp_dir=self.temp_dir,
         )
+        # 下发前钩子: core 回"未绑定"时给用户追加一条切换身份的提示
+        self.client.outbound_hook = self._on_outbound
 
     @override
     async def initialize(self) -> None:
@@ -237,6 +253,7 @@ class GsCoreAdapter(Star):
 
     @override
     async def terminate(self) -> None:
+        self._hint_pending.clear()
         await self.client.stop()
 
     def _clean_temp_dir(self) -> None:
@@ -1001,6 +1018,90 @@ class GsCoreAdapter(Star):
             f"[GsCore] 官机身份已解析, 按 bot_id=onebot 上报以复用 onebot 绑定: {detail}"
         )
 
+    # ------------------------------------------------------------------
+    # 用户显式选择的官机身份(真QQ / OpenID), 持久化在插件数据目录
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _identity_key(platform_id: str, openid: str) -> str:
+        return f"{platform_id}:{openid}"
+
+    def _identity_mode(self, platform_id: str, openid: str) -> str:
+        """该用户在官机下使用的身份: ``"openid"`` 或 ``"qq"``(默认)."""
+        return self._identity_overrides.get(
+            self._identity_key(platform_id, openid), "qq"
+        )
+
+    def _set_identity_mode(self, platform_id: str, openid: str, mode: str) -> None:
+        key = self._identity_key(platform_id, openid)
+        if mode == "openid":
+            self._identity_overrides[key] = "openid"
+        else:
+            self._identity_overrides.pop(key, None)
+        self._save_identity_overrides()
+
+    def _load_identity_overrides(self) -> None:
+        try:
+            if not self._identity_file.exists():
+                return
+            data = json.loads(self._identity_file.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001 - 损坏/不可读时按默认(真QQ)处理
+            logger.warning(f"[GsCore] 读取官机身份记录失败, 按默认(真QQ)处理: {exc}")
+            self._identity_overrides = {}
+            return
+        if isinstance(data, dict):
+            self._identity_overrides = {
+                str(k): str(v) for k, v in data.items() if str(v) in ("qq", "openid")
+            }
+
+    def _save_identity_overrides(self) -> None:
+        try:
+            self._identity_file.write_text(
+                json.dumps(self._identity_overrides, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            logger.warning(f"[GsCore] 保存官机身份记录失败: {exc}")
+
+    def _register_hint(self, platform_id: str, msg_id: str) -> None:
+        """登记"已按真 QQ 上报"的消息, 等 core 首帧回复判断要不要追加切换提示."""
+        now = time.monotonic()
+        if len(self._hint_pending) >= _HINT_MAX:
+            for key, deadline in list(self._hint_pending.items()):
+                if deadline <= now:
+                    self._hint_pending.pop(key, None)
+            if len(self._hint_pending) >= _HINT_MAX:
+                self._hint_pending.clear()
+        self._hint_pending[(platform_id, msg_id)] = now + _HINT_WINDOW
+
+    @staticmethod
+    def _outbound_text(msg: object) -> str:
+        parts: list[str] = []
+        for seg in getattr(msg, "content", None) or []:
+            if getattr(seg, "type", None) == "text":
+                data = getattr(seg, "data", None)
+                if data:
+                    parts.append(str(data))
+        return "".join(parts)
+
+    async def _on_outbound(self, msg: object) -> str:
+        """下发前: 若回复对应"已按真QQ上报"的消息且回"未绑定", 追加切换提示."""
+        platform_id = str(getattr(msg, "bot_self_id", "") or "")
+        msg_id = str(getattr(msg, "msg_id", "") or "")
+        deadline = self._hint_pending.pop((platform_id, msg_id), None)
+        if deadline is None or time.monotonic() > deadline:
+            return "send"
+        text = self._outbound_text(msg).lower()
+        if text and any(p in text for p in _UNBOUND_HINTS):
+            content = getattr(msg, "content", None)
+            if content:
+                content.append(
+                    GsMessage(
+                        type="text",
+                        data="\n（未在 QQ 身份下查到你的数据。想用原官机账号的话，发送「切换身份」即可切换）",
+                    )
+                )
+        return "send"
+
     def _platform_appid(self, platform_id: str) -> str:
         """从平台实例上取官机 AppID(取不到返回空串)."""
         platform = self.context.get_platform_inst(platform_id) if platform_id else None
@@ -1060,41 +1161,51 @@ class GsCoreAdapter(Star):
         # bot_id=onebot 上报, 以复用用户已有的 onebot 绑定 (一次绑定两端通用).
         report_bot_id = bot_id
         avatar = ""
+        converted = False
         if pn in QQ_OFFICIAL_PLATFORMS:
             sender_openid = str(event.get_sender_id())
             group_openid: str | None = group_id
-            # 官方机器人 user_id/group_id 是 OpenID, 需要转成真实 QQ 号再上报 core
-            sender_qq, group_qq = await self._resolve_official_identity(
-                event, platform_id
-            )
-            # 群聊必须 user+group 都解析成功才动字段, 否则会混进同一命名空间
-            if sender_qq and (not is_group or group_qq):
-                user_id = sender_qq
-                group_id = group_qq or group_id
-                report_bot_id = "onebot"
-                self._audit_identity_switch(
-                    platform_id, sender_openid, sender_qq, group_openid, group_qq
-                )
-            elif not sender_qq:
-                self._warn_once(
-                    f"user:{platform_id}:{sender_openid}",
-                    "[GsCore] 未找到该用户的 OpenID→QQ 映射(需管理员在 QQ官机增强 面板确认), "
-                    "仍按 OpenID 上报 "
-                    f"(openid={sender_openid})",
-                )
+            # 用户显式选择了 OpenID 身份时, 不解析真 QQ, 直接按 OpenID 上报
+            if self._identity_mode(platform_id, sender_openid) == "openid":
+                avatar = self._official_avatar(event, platform_id, None)
             else:
-                self._warn_once(
-                    f"group:{platform_id}:{group_openid}",
-                    f"[GsCore] 群 {group_openid} 暂无 OpenID→群号映射(需管理员在 QQ官机增强 "
-                    "面板完成群配对), 该群消息仍按 OpenID 上报",
+                # 官方机器人 user_id/group_id 是 OpenID, 需要转成真实 QQ 号再上报 core
+                sender_qq, group_qq = await self._resolve_official_identity(
+                    event, platform_id
                 )
-            avatar = self._official_avatar(event, platform_id, sender_qq)
+                # 群聊必须 user+group 都解析成功才动字段, 否则会混进同一命名空间
+                if sender_qq and (not is_group or group_qq):
+                    user_id = sender_qq
+                    group_id = group_qq or group_id
+                    report_bot_id = "onebot"
+                    converted = True
+                    self._audit_identity_switch(
+                        platform_id, sender_openid, sender_qq, group_openid, group_qq
+                    )
+                elif not sender_qq:
+                    self._warn_once(
+                        f"user:{platform_id}:{sender_openid}",
+                        "[GsCore] 未找到该用户的 OpenID→QQ 映射(需管理员在 QQ官机增强 面板确认), "
+                        "仍按 OpenID 上报 "
+                        f"(openid={sender_openid})",
+                    )
+                else:
+                    self._warn_once(
+                        f"group:{platform_id}:{group_openid}",
+                        f"[GsCore] 群 {group_openid} 暂无 OpenID→群号映射(需管理员在 QQ官机增强 "
+                        "面板完成群配对), 该群消息仍按 OpenID 上报",
+                    )
+                avatar = self._official_avatar(event, platform_id, sender_qq)
         elif pn == "aiocqhttp":
             avatar = f"https://q1.qlogo.cn/g?b=qq&nk={user_id}&s=640"
 
         sender = {"nickname": event.get_sender_name(), "avatar": avatar}
         # 非 onebot 平台下发时以 msg_id 回读会话 id(core 会原样带回)
         msg_id = event.get_session_id()
+        if converted:
+            # 已按真QQ上报: 追加一次性 token, 供 core 回"未绑定"时精准定位本条消息
+            # (下发前 client 会剥掉 "#token" 还原真实会话 id)
+            msg_id = f"{msg_id}#{uuid4().hex}"
         msg = MessageReceive(
             bot_id=report_bot_id,
             bot_self_id=platform_id,
@@ -1107,6 +1218,9 @@ class GsCoreAdapter(Star):
             user_pm=pm,
         )
         logger.info(f"【发送】[gsuid-core]: {msg.bot_id} <- {pn}/{platform_id}")
+
+        if converted:
+            self._register_hint(platform_id, msg_id)
 
         await self.client.report(msg)
 
@@ -1125,6 +1239,31 @@ class GsCoreAdapter(Star):
             yield event.plain_result("链接成功！")
         else:
             yield event.plain_result("正在尝试连接core, 请稍后通过日志确认连接状态...")
+
+    @filter.command("切换身份")
+    async def switch_identity_cmd(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        """在「真实 QQ」与「OpenID」之间切换自己的官机身份(每发一次即切换)."""
+        pn = event.get_platform_name()
+        if pn not in QQ_OFFICIAL_PLATFORMS:
+            yield event.plain_result("该指令仅在 QQ 官方机器人下有效。")
+            return
+        platform_id = event.get_platform_id() or event.get_self_id()
+        openid = str(event.get_sender_id() or "")
+        if not platform_id or not openid:
+            yield event.plain_result("无法获取当前身份, 请稍后再试。")
+            return
+        if self._identity_mode(platform_id, openid) == "openid":
+            self._set_identity_mode(platform_id, openid, "qq")
+            yield event.plain_result(
+                "已切回真实 QQ 身份（复用 OneBot 绑定）。再发一次切回 OpenID。"
+            )
+        else:
+            self._set_identity_mode(platform_id, openid, "openid")
+            yield event.plain_result(
+                "已切换为 OpenID 身份（按原官机账号上报）。再发一次切回真实 QQ。"
+            )
 
 
 async def file_to_base64(file_path: Path) -> str:

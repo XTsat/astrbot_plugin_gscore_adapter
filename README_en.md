@@ -27,6 +27,7 @@ Forwards every message AstrBot receives to [gsuid_core](https://docs.sayu-bot.co
 | Command | Permission | Description |
 |---|---|---|
 | `/连接 core` | Admin | Reconnect to core manually after fixing a network problem, without restarting AstrBot |
+| `/切换身份` | Everyone | Toggle your official-bot identity between real QQ (default, reuses OneBot bindings) and OpenID (the original official-bot account). Each call flips it; the choice is remembered across restarts |
 
 `/连接core` and `/链接core` are kept as legacy aliases.
 
@@ -77,6 +78,7 @@ Configuration is now grouped into Connection / Forwarding / Official bot identit
 
 - **"My bindings disappeared" on the official bot**: messages move under the real QQ / group number; data bound only under the OpenID is not migrated — rebind once under the real QQ (or turn `OFFICIAL_RESOLVE_IDENTITY` off to keep using OpenID).
 - **Official-bot messages still show an OpenID**: the user/group has no confirmed mapping in QQ Official Bot Plus (or the group is not paired); confirm it there and it will use the real QQ.
+- **I can't find my data on the official bot**: you have a confirmed mapping to real QQ but core has no data for that QQ; the reply will append "send 切换身份 to switch", which moves you back to the original official-bot (OpenID) account.
 - **AstrBot still answers messages matching a prefix**: check the prefix is listed in `GSCORE_ONLY_PREFIXES`, and that `GSCORE_ONLY_PREFIXES_STRICT` is not flipping the behaviour.
 
 ### Credits
