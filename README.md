@@ -1,7 +1,7 @@
 <div align="center">
 <img src="logo.png" alt="早柚核心适配器（GsCore）" width="160" />
 <h1>早柚核心适配器（GsCore）</h1>
-<p><a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.6.0-blue.svg" alt="version v0.6.0" /></a></p>
+<p><a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.6.1-blue.svg" alt="version v0.6.1" /></a></p>
 <p><strong>用于链接SayuCore（早柚核心）的适配器！适用于多种游戏功能, 原神、星铁、绝区零、鸣潮、雀魂等游戏的最佳工具箱！</strong></p>
 <p><sub>多平台消息互通 &nbsp;&nbsp; 消息段完整转换 &nbsp;&nbsp; 群事件上报 &nbsp;&nbsp; 官方机器人身份解析</sub></p>
 <p><strong>中文</strong> &nbsp;/&nbsp; <a href="README_en.md">English</a></p>

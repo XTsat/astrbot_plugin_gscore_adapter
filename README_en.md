@@ -1,7 +1,7 @@
 <div align="center">
 <img src="logo.png" alt="Gscore Adapter" width="160" />
 <h1>Gscore Adapter</h1>
-<p><a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.6.0-blue.svg" alt="version v0.6.0" /></a></p>
+<p><a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.6.1-blue.svg" alt="version v0.6.1" /></a></p>
 <p><strong>An adapter for linking SayuCore (gsuid_core). One core for all your games: Genshin Impact, Honkai: Star Rail, Zenless Zone Zero, Wuthering Waves, Mahjong Soul and more.</strong></p>
 <p><sub>Multi-platform messaging &nbsp;&nbsp; Full message conversion &nbsp;&nbsp; Group event reporting &nbsp;&nbsp; Official bot identity resolution</sub></p>
 <p><a href="README.md">中文</a> &nbsp;/&nbsp; <strong>English</strong></p>
